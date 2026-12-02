@@ -1,0 +1,38 @@
+{
+  "name": "doubao-mcp",
+  "version": "2.3.0",
+  "description": "Standalone MCP server that turns the Doubao (豆包) desktop client into persistent child agents: delegate tasks, continue them across turns, run them asynchronously. Works with any MCP client.",
+  "type": "module",
+  "license": "MIT",
+  "main": "./server.mjs",
+  "exports": {
+    ".": "./server.mjs",
+    "./cli": "./cli.mjs",
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "doubao-mcp": "./cli.mjs"
+  },
+  "scripts": {
+    "test": "node test/normal-flow.mjs && node test/send.mjs && node test/settle.mjs && node test/needs-input.mjs && node test/tracking.mjs && node test/hardening.mjs && node test/review-fixes.mjs && node test/reliability.mjs && node test/review-round2.mjs && node test/features.mjs && node test/p1-results.mjs && node test/conformance.mjs && node test/regressions.mjs",
+    "test:settle": "node test/settle.mjs",
+    "test:hardening": "node test/hardening.mjs",
+    "test:needs-input": "node test/needs-input.mjs",
+    "test:tracking": "node test/tracking.mjs",
+    "test:conformance": "node test/conformance.mjs",
+    "test:regressions": "node test/regressions.mjs",
+    "doctor": "node cli.mjs doctor"
+  },
+  "files": [
+    "server.mjs",
+    "cli.mjs",
+    "run-turn.mjs",
+    "src/",
+    "docs/",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "keywords": ["mcp", "model-context-protocol", "doubao", "豆包", "delegate", "subagent", "cdp", "automation"]
+}
