@@ -135,6 +135,10 @@ function reconcile(rec) {
     status: 'error',
     lastError: `the detached worker for this turn is gone (pid ${w.pid ?? 'unknown'}), so the turn never recorded a result`,
     workerLostAt: new Date().toISOString(),
+    // A dead worker's last live text is still the only evidence of what the turn
+    // produced; keep it as a partial rather than silently dropping it.
+    ...(rec.partialReply ? {} : (rec.liveReply ? { partialReply: String(rec.liveReply) } : {})),
+    live: null,
   };
 }
 
@@ -166,6 +170,18 @@ export function resolveAgent({ agentId, label, owner }) {
     return matches.length ? matches[matches.length - 1] : undefined;
   }
   return undefined;
+}
+
+/**
+ * The child that was already started for one caller idempotency key.
+ *
+ * `spawn` mints a fresh agentId per call, so replay protection cannot live on a
+ * single record: a caller retry would otherwise create a second child and dispatch
+ * the same task twice. The key is scoped to the owner namespace.
+ */
+export function findByDispatchKey(owner, key) {
+  if (!key) return undefined;
+  return listAgents(owner).find(a => a.dispatch?.key === key);
 }
 
 export function upsertAgent(patch) {
@@ -238,7 +254,7 @@ export function recordTurn(id, { reply, ...rest }) {
  * Every write that completes a turn must carry the returned turnId so stale
  * workers cannot overwrite it (see recordTurn / recordAsyncResult / attachWorker).
  */
-export function beginTurn(id, { turnId, task = null } = {}) {
+export function beginTurn(id, { turnId, task = null, force = false, idempotencyKey = null } = {}) {
   recoverResults();
   return withStoreLock(() => {
     const all = readAll();
@@ -251,6 +267,12 @@ export function beginTurn(id, { turnId, task = null } = {}) {
     // callers both succeed. A dead/crashed worker is handled by reconcile(),
     // which turns a `working` row into `error` and makes it claimable again.
     if (existing.status === 'working') return null;
+    // A turn that ended WITHOUT a confirmed outcome still owns the child until it
+    // is reconciled read-only. Re-dispatching into that window is exactly how the
+    // same task gets submitted twice: the caller saw "not confirmed", assumed
+    // "failed", and sent again. `force` is the explicit override after a caller
+    // has verified read-only that nothing was delivered.
+    if (!force && (existing.status === 'unconfirmed' || existing.status === 'pending_result')) return null;
     const now = new Date().toISOString();
     const next = {
       ...existing,
@@ -260,8 +282,13 @@ export function beginTurn(id, { turnId, task = null } = {}) {
       lastError: null,
       lastReply: null,
       partialReply: null,
+      liveReply: null,
+      live: null,
+      lastObservedAt: null,
       metadata: null,
       workerLostAt: null,
+      mayHaveBeenSent: false,
+      dispatch: idempotencyKey ? { key: idempotencyKey, state: 'claimed', claimedAt: now } : null,
       task: task !== null ? String(task).slice(0, 500) : existing.task,
       turnStartedAt: now,
       updatedAt: now,
@@ -272,6 +299,20 @@ export function beginTurn(id, { turnId, task = null } = {}) {
     writeAll(all);
     return turnId;
   });
+}
+
+/**
+ * Map a failed turn's stage to the status a reader sees.
+ *
+ * The point is to keep "we stopped observing" and "the turn definitely failed"
+ * apart. A timeout means we no longer know what Doubao did; reporting it as
+ * `error` invites the caller to re-dispatch. These states therefore get their own
+ * names and are surfaced as unresolved, never as a confirmed failure.
+ */
+export function failureStatus({ stage } = {}) {
+  if (stage === 'send-unconfirmed') return 'unconfirmed';
+  if (stage === 'timeout-partial' || stage === 'timeout-no-reply') return 'pending_result';
+  return 'error';
 }
 
 /** Prevent stale workers from sending or observing a replacement turn. */
@@ -347,6 +388,42 @@ export function heartbeat(id, turnId = null) {
 }
 
 /**
+ * Persist what the child is producing RIGHT NOW, while the turn is still running.
+ *
+ * The worker owns the page; the MCP server (possibly another process) only reads
+ * the store. Without this, an in-progress child looked like "working" with no
+ * content, and a caller could not tell "thinking/using tools" from "wedged". The
+ * text is the latest full assistant message observed on the page, so a caller can
+ * see what the child is doing without waiting for the turn to end.
+ *
+ * Writes are deliberately cheap and idempotent: the worker throttles calls, and a
+ * unchanged text only refreshes observation metadata.
+ */
+export function recordLive(id, { text, loadingCount = 0, sendBtn = null, stopVisible = false, conversationId = null, phase = null, turnId = null } = {}) {
+  return updateTurn(id, turnId, existing => {
+    const now = new Date().toISOString();
+    const next = typeof text === 'string' && text.length
+      ? { liveReply: text }
+      : (existing.liveReply ? { liveReply: existing.liveReply } : {});
+    return {
+      ...existing,
+      ...next,
+      live: {
+        at: now,
+        loadingCount,
+        sendBtn,
+        stopVisible,
+        phase,
+        // "Doubao is generating" is the reliable running signal on this client.
+        turnActive: Boolean(loadingCount > 0 || stopVisible || sendBtn === 'disabled'),
+      },
+      lastObservedAt: now,
+      ...(conversationId ? { conversationId } : {}),
+    };
+  });
+}
+
+/**
  * Record which CDP page target a turn is driving.
  *
  * Needed so a later turn can tell a LIVE task window from one orphaned by a
@@ -395,7 +472,7 @@ function configuredAskTag() {
 }
 
 /** Record the outcome of a background (detached) turn. */
-export function recordAsyncResult(id, { ok, reply, error, conversationId, cwd, model, partial, question, askParentTag, metadata = null, resultId = null, status = 'idle', turnId = null }) {
+export function recordAsyncResult(id, { ok, reply, error, conversationId, cwd, model, partial, question, askParentTag, metadata = null, resultId = null, status = null, turnId = null, dispatch = null, mayHaveBeenSent = false }) {
   // A detached worker records only the reply text, so the question is parsed
   // here: one place decides what `needs_input` means, sync and async alike.
   const asked = ok
@@ -407,13 +484,17 @@ export function recordAsyncResult(id, { ok, reply, error, conversationId, cwd, m
     if (!ownsTurn(existing, turnId)) return null;
     return {
       ...existing,
-      status: ok ? (asked ? 'needs_input' : status) : 'error',
+      status: ok ? (asked ? 'needs_input' : (status || 'idle')) : (status || 'error'),
       lastResultId: resultId,
       metadata,
       conversationId: conversationId ?? existing.conversationId,
       cwd: cwd ?? existing.cwd,
       model: model ?? existing.model,
+      dispatch: dispatch ?? existing.dispatch ?? null,
+      mayHaveBeenSent: Boolean(ok || mayHaveBeenSent),
       worker: null,
+      live: null,
+      liveReply: null,
       ...(ok
         ? {
             // Full reply, not a truncated copy — callers read it back via
@@ -428,6 +509,47 @@ export function recordAsyncResult(id, { ok, reply, error, conversationId, cwd, m
             lastError: String(error ?? 'unknown error').slice(0, 2000),
             ...(partial ? { partialReply: String(partial) } : {}),
           }),
+    };
+  });
+}
+
+/**
+ * Record a result recovered by RE-READING an existing conversation.
+ *
+ * `read_result` never sends anything: it reopens the child's stored conversation
+ * and adopts whatever the last assistant message says. That is the safe way out of
+ * `pending_result` / `unconfirmed`: the late answer is collected instead of the
+ * task being dispatched a second time.
+ *
+ * Recovery must never overwrite a live turn or a newer turn's result, and must not
+ * inflate the turn counter when called twice for the same turn.
+ */
+export function recordRecoveredResult(id, { reply, conversationId, question, askParentTag, metadata = null, turnId = null } = {}) {
+  const text = String(reply ?? '');
+  if (!text) return undefined;
+  const asked = normalizeQuestion(question ?? extractParentQuestion(text, askParentTag || configuredAskTag())?.question);
+  return updateAgent(id, existing => {
+    if (existing.status === 'working' && !workerIsDead(existing)) return null;
+    if (turnId && existing.turnId && existing.turnId !== turnId) return null;
+    const unresolved = ['pending_result', 'unconfirmed', 'error'].includes(existing.status);
+    const alreadyCounted = existing.recoveredTurnId && existing.recoveredTurnId === existing.turnId;
+    return {
+      ...existing,
+      status: asked ? 'needs_input' : 'idle',
+      lastReply: text,
+      lastQuestion: asked,
+      lastError: null,
+      conversationId: conversationId ?? existing.conversationId,
+      metadata: metadata ?? existing.metadata,
+      mayHaveBeenSent: true,
+      recovered: true,
+      recoveredAt: new Date().toISOString(),
+      recoveredTurnId: existing.turnId ?? existing.recoveredTurnId ?? null,
+      turns: (existing.turns || 0) + (unresolved && !alreadyCounted ? 1 : 0),
+      ...(unresolved ? {} : { lastTurnAt: existing.lastTurnAt ?? new Date().toISOString() }),
+      dispatch: existing.dispatch
+        ? { ...existing.dispatch, state: 'confirmed', resolvedBy: 'read-result' }
+        : { state: 'confirmed', resolvedBy: 'read-result' },
     };
   });
 }

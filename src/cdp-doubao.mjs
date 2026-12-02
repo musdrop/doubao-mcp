@@ -52,6 +52,17 @@ const SEL = {
 /** Where an unused task window is parked so it never obscures the user's work. */
 const OFFSCREEN = { left: -32000, top: -32000, width: 1280, height: 900, windowState: 'normal' };
 
+/**
+ * No-activity watchdog for a turn that was sent but never produced a reply.
+ *
+ * This is NOT a task time limit: a turn that is visibly generating (loading,
+ * disabled send button, stop control) keeps resetting it indefinitely. It only
+ * fires when the client has shown NO generation and NO new text for this long,
+ * which means the page is blocked (network/verification) or the reply was lost.
+ * Without it, "no reply" would poll forever after the hard timeout was removed.
+ */
+const STALL_MS = 120000;
+
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
 function checkTurnOwnership(isCurrentTurn) {
@@ -69,15 +80,24 @@ function checkTurnOwnership(isCurrentTurn) {
  * completion logic inferred it from replaying the answer text and waiting for a
  * fixed quiet period, which is what produced the artificial 45s/12s delays.
  */
-function stateExpression() {
+export function stateExpression() {
   return `(() => {
     const rows = [...document.querySelectorAll('[data-testid=receive_message]')];
     const sent = [...document.querySelectorAll('[data-testid=send_message]')];
     const last = rows[rows.length - 1];
     const body = last ? last.querySelector('[data-testid=message_text_content]') : null;
-    const m = location.href.match(/doubao-chat\\/chat\\/(\\d+)/);
+    const rawBody = document.body.innerText.replace(/\\s+/g, '');
+    // Conversation ids are normally numeric, but local-computer conversations use
+    // a "local_<id>" form (and the client may redirect to chrome://). Accept both,
+    // otherwise a perfectly valid turn is reported as un-resumable.
+    const m = location.href.match(/doubao-chat\\/chat\\/([A-Za-z0-9_-]+)/);
     return {
-      verificationRequired: /请选择所有符合上文描述的图片[，,]?并拖拽到下方/.test(document.body.innerText.replace(/\s+/g,'')),
+      // The challenge wording differs between builds: "select ... and drag" and
+      // "click all images". Missing the latter made the worker poll a blocked
+      // client forever instead of reporting it.
+      verificationRequired: /请(?:选择|点击)所有符合上文描述的图片/.test(rawBody),
+      // A network failure (e.g. [5110]) often appears INSIDE that challenge modal.
+      networkError: /检测到您的网络环境较差|请更换网络或者稍后再试|\\[5110\\]/.test(rawBody),
       url: location.href,
       conversationId: m ? m[1] : null,
       recvCount: rows.length,
@@ -117,9 +137,17 @@ function stateExpression() {
 
 async function readState(s) {
   const state = await s.evaluate(stateExpression());
-  if (state.verificationRequired) {
-    const err = new Error('Doubao requires manual verification; complete the challenge in the client before retrying. No verification was attempted.');
-    err.code = 'client-verification-required';
+  if (state.verificationRequired || state.networkError) {
+    // A blocked client cannot produce a reply at all. Reporting this explicitly is
+    // what stops the observation loop: without it the worker waited forever on a
+    // page that was never going to answer.
+    const network = state.networkError
+      ? ' The client also reports a network error (e.g. [5110]); check the connection first.'
+      : '';
+    const err = new Error(
+      `Doubao is blocked by a manual verification challenge or a network error; complete it in the client and retry.${network} No verification was attempted and no task was submitted.`
+    );
+    err.code = state.verificationRequired ? 'client-verification-required' : 'client-network-error';
     throw err;
   }
   return state;
@@ -242,31 +270,16 @@ async function waitForComposer(s, timeoutMs = 45000) {
       // The editor is enough to start typing; stop waiting for the chip after a
       // short grace period so a UI change cannot stall every turn.
       if (st.composerReady && Date.now() > deadline - timeoutMs + 8000) return st;
-    } catch (err) { if(err.code === 'client-verification-required') throw err; /* navigating */ }
+    } catch (err) {
+      // A blocked client must abort immediately; any other error here is just the
+      // page still navigating.
+      if (err.code === 'client-verification-required' || err.code === 'client-network-error') throw err;
+    }
   }
   if (last?.composerReady) return last;
   throw new Error(`the task page did not become ready within ${timeoutMs}ms`);
 }
 
-/**
- * Click the send button once it is present and enabled.
- *
- * The button only exists while the composer holds text, and is disabled while a
- * turn streams, so it must be polled rather than read once.
- */
-/**
- * Insert the prompt and send it, verifying that the client actually accepted it.
- *
- * Measured behaviour of this client build: the send button can be present and
- * enabled while the click is still swallowed, because the editor's own state has
- * not caught up with the DOM after `insertText`. A single click therefore loses
- * the task roughly one time in three when several turns start together, and
- * neither OS focus nor visibility explains it (a hidden window can send, a
- * focused one can fail). The only reliable rule is to VERIFY: the sent-row count
- * must rise, otherwise the text is re-inserted and the click repeated.
- *
- * `before` is the state captured before sending, used as the baseline.
- */
 function normalizeComposerText(value) {
   // ProseMirror paragraphs add blank lines to innerText, and browsers can use
   // NBSP to display consecutive spaces. Normalize comparison only: insert the
@@ -274,61 +287,135 @@ function normalizeComposerText(value) {
   return String(value ?? '').replace(/\r\n?/g, '\n').replace(/\u00a0/g, ' ').replace(/\n+/g, '\n').trim();
 }
 
+/** Replace any draft (fresh page or restored text) with exactly our prompt. */
+async function replaceComposerText(s, prompt) {
+  // ProseMirror does not accept a raw text assignment: clear it, then insert
+  // through execCommand so the editor records a real edit and enables the button.
+  await s.evaluate(`(() => {
+    const e = document.querySelector('${SEL.editor}');
+    if (!e) return false;
+    e.focus();
+    e.innerHTML = '<p><br></p>';
+    e.dispatchEvent(new InputEvent('input', { bubbles: true }));
+    return true;
+  })()`).catch(() => {});
+  await sleep(150);
+  await s.evaluate(`(() => {
+    const e = document.querySelector('${SEL.editor}');
+    if (!e) return false;
+    e.focus();
+    const r = document.createRange();
+    r.selectNodeContents(e);
+    const sel = window.getSelection();
+    if (sel) { sel.removeAllRanges(); sel.addRange(r); }
+    document.execCommand('insertText', false, ${JSON.stringify(prompt)});
+    return true;
+  })()`);
+}
+
+/**
+ * Click the send button, but only while the composer still holds exactly our
+ * text. Returns the click outcome WITHOUT retrying.
+ */
+async function clickSendOnce(s, expectedText) {
+  return s.evaluate(`(() => {
+    const e = document.querySelector('${SEL.editor}');
+    const normalize = ${normalizeComposerText.toString()};
+    if (normalize(e?.innerText) !== ${JSON.stringify(expectedText)}) return 'draft-mismatch';
+    const b = document.querySelector('${SEL.send}');
+    if (!b) return 'absent';
+    if (b.disabled === true || b.getAttribute('aria-disabled') === 'true') return 'disabled';
+    b.click();
+    return 'clicked';
+  })()`);
+}
+
+/**
+ * Positive evidence that a message left the composer.
+ *
+ * `sentCount` is the primary signal, but measured runs showed it can lag behind a
+ * successful send. The client clears the composer only once it accepts a message,
+ * and it only starts `message_loading` / shows a stop control after a turn begins,
+ * so those are independent proof that the send DID happen even when the count has
+ * not caught up yet.
+ */
+function sendEvidence(st, before, clicked, sawDraft) {
+  if (st.sentCount > before.sentCount) return { confirmSignal: 'sent-row' };
+  if (!clicked) return null;
+  if (sawDraft && (st.composerText || '') === '') return { confirmSignal: 'composer-cleared' };
+  if (st.loadingCount > 0 || st.stopVisible) return { confirmSignal: 'turn-started' };
+  if (st.conversationId && st.conversationId !== before.conversationId) return { confirmSignal: 'conversation-id' };
+  return null;
+}
+
+/**
+ * Insert the prompt and send it EXACTLY ONCE, then verify without duplicating.
+ *
+ * The previous loop treated "the sent-row count did not rise" as "the click was
+ * swallowed" and re-inserted + re-clicked for up to 30s. Offline reproduction
+ * proved the consequence: when the client accepted a message but its sent-row
+ * count lagged, that loop submitted the same task a SECOND time and then reported
+ * failure — a duplicate dispatch disguised as an error.
+ *
+ * The rule is now: at most ONE dispatch click per turn. Re-typing before the first
+ * click is safe (nothing has been sent); after a click, no further click is ever
+ * issued. Delivery is accepted on positive evidence (sent row, cleared composer,
+ * started turn, new conversation id). If the deadline passes with a click already
+ * dispatched and no evidence, the state is reported as UNKNOWN (`ok:false`,
+ * `unconfirmed:true`) so the caller can re-observe read-only instead of resending.
+ */
 async function insertAndSend(s, prompt, before, deadlineMs, isCurrentTurn) {
   const deadline = Math.min(deadlineMs, Date.now() + 30000);
   const expectedText = normalizeComposerText(prompt);
   let attempts = 0;
+  let clicks = 0;
   let lastClick = null;
+  let lastState = null;
+  let sawDraft = false;
 
   while (Date.now() < deadline) {
     checkTurnOwnership(isCurrentTurn);
     const st = await readState(s);
-    if (st.sentCount > before.sentCount) {
-      return { ok: true, attempts, typedLen: st.composerText.length, sendMethod: 'verified-button-click', state:st };
+    lastState = st;
+    attempts += 1;
+
+    // Delivery already provable — do not touch the composer again.
+    const evidence = sendEvidence(st, before, clicks > 0, sawDraft);
+    if (evidence) {
+      return {
+        ok: true, ...evidence, attempts, clicks, state: st,
+        sendMethod: clicks > 0 ? 'verified-button-click' : 'already-sent',
+      };
     }
+
+    // A click was already dispatched for this turn. NEVER click again: if it was
+    // accepted, a second click duplicates the task. Keep observing until the
+    // budget ends, then report the state as unknown.
+    if (clicks > 0) { await sleep(400); continue; }
 
     // The composer must hold our text before a click can mean anything.
     if (normalizeComposerText(st.composerText) !== expectedText) {
-      await s.evaluate(`(() => {
-        const e = document.querySelector('${SEL.editor}');
-        if (!e) return false;
-        e.focus();
-        e.innerHTML = '<p><br></p>';
-        e.dispatchEvent(new InputEvent('input', { bubbles: true }));
-        return true;
-      })()`).catch(() => {});
-      await sleep(150);
-      await s.evaluate(`(() => {
-        const e = document.querySelector('${SEL.editor}');
-        if (!e) return false;
-        e.focus();
-        const r = document.createRange();
-        r.selectNodeContents(e);
-        const sel = window.getSelection();
-        if (sel) { sel.removeAllRanges(); sel.addRange(r); }
-        document.execCommand('insertText', false, ${JSON.stringify(prompt)});
-        return true;
-      })()`);
+      await replaceComposerText(s, prompt);
       await sleep(400);
-      attempts += 1;
       continue;
     }
+    sawDraft = true;
 
     checkTurnOwnership(isCurrentTurn);
-    lastClick = await s.evaluate(`(() => {
-      const e = document.querySelector('${SEL.editor}');
-      const normalize = ${normalizeComposerText.toString()};
-      if (normalize(e?.innerText) !== ${JSON.stringify(expectedText)}) return 'draft-mismatch';
-      const b = document.querySelector('${SEL.send}');
-      if (!b) return 'absent';
-      if (b.disabled === true || b.getAttribute('aria-disabled') === 'true') return 'disabled';
-      b.click();
-      return 'clicked';
-    })()`);
-    attempts += 1;
-    await sleep(500);
+    lastClick = await clickSendOnce(s, expectedText);
+    if (lastClick === 'clicked') clicks = 1;
+    await sleep(400);
   }
-  return { ok: false, attempts, lastClick, sendMethod: 'button-click' };
+
+  return {
+    ok: false,
+    // `unconfirmed` means a click WAS dispatched: the message may have been
+    // delivered. `not-submitted` means no click ever landed. The caller must not
+    // silently retry in either case.
+    unconfirmed: clicks > 0,
+    attempts, clicks, lastClick, state: lastState,
+    sendMethod: 'button-click',
+  };
 }
 
 /**
@@ -447,7 +534,7 @@ export async function runTurnInPage(s, options) {
   }
 }
 
-async function observeTurnInPage(s, { prompt, onProgress, deadlineMs, isCurrentTurn }, context) {
+async function observeTurnInPage(s, { prompt, onProgress, deadlineMs, isCurrentTurn, dispatchKey = null, stallMs = STALL_MS }, context) {
   checkTurnOwnership(isCurrentTurn);
   const before = await readState(s);
   context.conversationId = before.conversationId ?? null;
@@ -464,15 +551,35 @@ async function observeTurnInPage(s, { prompt, onProgress, deadlineMs, isCurrentT
   //
   // Measured: CDP `Input.dispatchKeyEvent` is routed to the window that owns OS
   // focus, so with two task windows open only the focused one would send and the
-  // other silently did nothing. The click is verified and repeated, because the
-  // client can also swallow a click while its editor state catches up.
+  // other silently did nothing. A click the client swallows is retried, but only
+  // BEFORE any click has been dispatched — after that, resending is forbidden
+  // (see insertAndSend). The dispatch record below is the send receipt.
   const sentResult = await insertAndSend(s, prompt, before, deadlineMs, isCurrentTurn);
+  const dispatch = {
+    key: dispatchKey,
+    state: sentResult.ok ? 'confirmed' : (sentResult.unconfirmed ? 'unconfirmed' : 'not-sent'),
+    confirmedBy: sentResult.confirmSignal ?? null,
+    clicks: sentResult.clicks ?? 0,
+    attemptedAt: new Date().toISOString(),
+    sentCountBefore: before.sentCount,
+    sentCountAfter: sentResult.state?.sentCount ?? null,
+  };
   if (!sentResult.ok) {
+    // A click was dispatched but never confirmed: the message may or may not have
+    // been delivered. Reporting a hard "failed" here is what invites a resend and
+    // produces duplicates, so the stage says exactly how much is unknown.
     return {
-      ok: false, stage: 'send',
-      error: 'the prompt never appeared as a sent message',
+      ok: false,
+      stage: sentResult.unconfirmed ? 'send-unconfirmed' : 'send-failed',
+      outcome: 'indeterminate',
+      mayHaveBeenSent: Boolean(sentResult.unconfirmed),
+      error: sentResult.unconfirmed
+        ? 'a send click was dispatched but the client never confirmed delivery; the task may or may not have been submitted — do not resend without checking'
+        : 'the prompt could not be submitted; no message was sent',
+      dispatch,
       sendMethod: sentResult.sendMethod,
-      diagnostic: { attempts: sentResult.attempts, lastClick: sentResult.lastClick },
+      diagnostic: { attempts: sentResult.attempts, clicks: sentResult.clicks, lastClick: sentResult.lastClick },
+      conversationId: context.conversationId ?? before.conversationId ?? null,
     };
   }
   observe(sentResult.state);
@@ -507,6 +614,10 @@ async function observeTurnInPage(s, { prompt, onProgress, deadlineMs, isCurrentT
   let sawDisabled = false;
   let candidateText = '';
   let lastBeat = 0;
+  let lastLiveAt = 0;
+  // Resets on any observable progress: active generation, a new reply row, or new
+  // text. It is NOT a wall-clock task limit.
+  let lastActivityAt = Date.now();
 
   polling: while (Date.now() < deadlineMs) {
     await sleep(400);
@@ -531,14 +642,38 @@ async function observeTurnInPage(s, { prompt, onProgress, deadlineMs, isCurrentT
     // be accepted the instant loading clears — a false completion.
     if (st.loadingCount > 0 || st.sendBtn === 'disabled' || st.stopVisible) {
       stablePolls = 0;
+      lastActivityAt = Date.now();
       if (st.loadingCount > 0) sawActive = true;
       if (st.sendBtn === 'disabled') sawDisabled = true;
       continue;
     }
 
+    // No generation and no new text for the stall window: the page is blocked or
+    // the reply was lost. End with an UNKNOWN result instead of polling forever;
+    // the task was sent, so the caller re-reads rather than re-sends.
+    if (Date.now() - lastActivityAt > stallMs) {
+      return {
+        ok: false,
+        stage: observedText ? 'timeout-partial' : 'timeout-no-reply',
+        outcome: 'observation-ended',
+        mayHaveBeenSent: true,
+        dispatch: { ...dispatch, state: 'confirmed' },
+        send: { ...dispatch, state: 'confirmed', method: sendMethod, confirmedBy: dispatch.confirmedBy ?? 'reply-observed' },
+        conversationId,
+        partialText: observedText || undefined,
+        sawActive,
+        sawDisabled,
+        lastSendBtn: st?.sendBtn,
+        lastLoading: st?.loadingCount,
+        elapsedMs: Date.now() - started,
+        error: `the task was sent but the client showed no generation and no new reply for ${Math.round(stallMs / 1000)}s; it may be blocked by a network error or verification challenge, or the reply was lost — re-read the conversation instead of re-sending`,
+      };
+    }
+
     const isNewReply = st.recvCount > before.recvCount
       || (st.text && st.text !== before.text);
     if (!isNewReply) { stablePolls = 0; continue; }
+    lastActivityAt = Date.now();
 
     if (!st.text) { stablePolls = 0; continue; }
 
@@ -547,6 +682,20 @@ async function observeTurnInPage(s, { prompt, onProgress, deadlineMs, isCurrentT
       stablePolls = 0;
     }
     stablePolls += 1;
+
+    // Publish what the child is producing while the turn is still running, so a
+    // caller reading agent_status sees the current message/tool progress instead
+    // of an opaque "working". Throttled because this lands in the shared store.
+    if (candidateText && Date.now() - lastLiveAt > 1200) {
+      lastLiveAt = Date.now();
+      try {
+        onProgress?.({
+          phase: 'reply', text: candidateText,
+          loading: st.loadingCount, sendBtn: st.sendBtn, stopVisible: st.stopVisible,
+          conversationId, elapsedMs: Date.now() - started,
+        });
+      } catch { /* a callback must never fail a turn */ }
+    }
 
     if (!isTurnSettled({
       loadingCount: st.loadingCount,
@@ -588,12 +737,22 @@ async function observeTurnInPage(s, { prompt, onProgress, deadlineMs, isCurrentT
       elapsedMs: Date.now() - started,
       modeText: st.modeText,
       url: st.url,
+      dispatch: { ...dispatch, state: 'confirmed' },
+      mayHaveBeenSent: true,
+      send: { ...dispatch, state: 'confirmed', method: sendMethod, confirmedBy: dispatch.confirmedBy ?? 'reply-observed' },
     };
   }
 
   return {
     ok: false,
     stage: observedText ? 'timeout-partial' : 'timeout-no-reply',
+    outcome: 'observation-ended',
+    // The send was confirmed, so Doubao definitely received the task. What we
+    // lack is the END of the turn, not the dispatch. Keeping that distinction is
+    // what lets a caller resume observation instead of re-sending.
+    mayHaveBeenSent: true,
+    dispatch: { ...dispatch, state: 'confirmed' },
+    send: { ...dispatch, state: 'confirmed', method: sendMethod, confirmedBy: dispatch.confirmedBy ?? 'reply-observed' },
     conversationId,
     partialText: observedText || undefined,
     sawActive,
@@ -602,8 +761,8 @@ async function observeTurnInPage(s, { prompt, onProgress, deadlineMs, isCurrentT
     lastLoading: st?.loadingCount,
     elapsedMs: Date.now() - started,
     error: observedText
-      ? `the turn did not report completion within the budget; last text (${observedText.length} chars) may be partial`
-      : 'no reply appeared within the budget',
+      ? `the turn did not report completion within the observation budget; last text (${observedText.length} chars) may be partial. The task WAS sent — re-read the conversation instead of re-sending`
+      : 'no reply appeared within the observation budget, but the task WAS sent — re-read the conversation instead of re-sending',
   };
 }
 
@@ -612,9 +771,13 @@ async function observeTurnInPage(s, { prompt, onProgress, deadlineMs, isCurrentT
  *
  * Returns the reply text, or an error describing exactly what was observed.
  */
-export async function runDoubaoGui({ task, cwd, timeoutMs, config, port, conversationId, agentId, turnId, onProgress }) {
+export async function runDoubaoGui({ task, cwd, timeoutMs, config, port, conversationId, agentId, turnId, onProgress, dispatchKey = null }) {
   const c = config.doubao || {};
-  const budget = Math.max(30000, Number(timeoutMs) || Number(c.turnTimeoutMs) || 600000);
+  // 0 / unset means NO LIMIT. There is no way to terminate the child, so it must
+  // run to completion; the caller tracks it through live status instead of racing
+  // a timer. A non-zero value is only a safety ceiling for a wedged page.
+  const configured = timeoutMs !== undefined && timeoutMs !== null ? Number(timeoutMs) : Number(c.turnTimeoutMs);
+  const budget = Number.isFinite(configured) && configured > 0 ? Math.max(30000, configured) : Infinity;
   const deadline = Date.now() + budget;
   let target = null;
   const isCurrentTurn = agentId ? () => isTurnActive(agentId,turnId) : undefined;
@@ -683,6 +846,8 @@ export async function runDoubaoGui({ task, cwd, timeoutMs, config, port, convers
       onProgress,
       deadlineMs: deadline,
       isCurrentTurn,
+      dispatchKey,
+      stallMs: Number(c.stallMs) > 0 ? Number(c.stallMs) : STALL_MS,
     });
 
     if (!turn.ok) {
@@ -690,6 +855,7 @@ export async function runDoubaoGui({ task, cwd, timeoutMs, config, port, convers
         ok: false,
         target: 'doubao-gui',
         stage: turn.stage,
+        outcome: turn.outcome,
         error: turn.error,
         partialText: turn.partialText,
         conversationId: turn.conversationId || resumeId,
@@ -699,6 +865,11 @@ export async function runDoubaoGui({ task, cwd, timeoutMs, config, port, convers
         // instead of only a generic stage name.
         diagnostic: turn.diagnostic,
         sendMethod: turn.sendMethod,
+        // The send receipt: whether the message left the composer, and how that
+        // was confirmed. Persisted so a later reader never has to guess.
+        dispatch: turn.dispatch ?? null,
+        mayHaveBeenSent: Boolean(turn.mayHaveBeenSent),
+        send: turn.send ?? null,
       };
     }
 
@@ -723,6 +894,9 @@ export async function runDoubaoGui({ task, cwd, timeoutMs, config, port, convers
       }),
       // Reported so callers can see the completion signal that was actually used.
       completion: { signal: turn.completionSignal, sawActive: turn.sawActive, elapsedMs: turn.elapsedMs },
+      dispatch: turn.dispatch ?? null,
+      mayHaveBeenSent: true,
+      send: turn.send ?? null,
       note: 'Ran in a 工作 conversation in 本地电脑 mode; read back from the Doubao desktop client UI with Doubao own tools and its default model.',
     };
   } catch (err) {
@@ -737,6 +911,95 @@ export async function runDoubaoGui({ task, cwd, timeoutMs, config, port, convers
         try { clearPageTarget(agentId, turnId); } catch { /* ignore */ }
       }
     }
+    try { target?.browser?.close(); } catch { /* ignore */ }
+  }
+}
+
+/**
+ * Re-read the LAST assistant reply of an existing conversation, read-only.
+ *
+ * This is the recovery path for `pending_result` / `unconfirmed`: the task was
+ * (or may have been) submitted, but observation ended before the answer arrived.
+ * Instead of posting the instruction again, reopen the child's own conversation
+ * and read what is already there.
+ *
+ * It NEVER types into the composer and NEVER clicks send. The only interaction is
+ * navigation to the stored conversation id.
+ */
+export async function reobserveConversation({ conversationId, config, port, timeoutMs, agentId, turnId, onProgress }) {
+  if (!conversationId) {
+    return { ok: false, stage: 'no-conversation', error: 'no stored conversation id to read; a result cannot be recovered read-only' };
+  }
+  const c = config?.doubao || {};
+  const budget = Math.max(5000, Number(timeoutMs) || 30000);
+  const deadline = Date.now() + budget;
+  const p = Number(port) || Number(c.cdpPort) || 9223;
+  const isCurrentTurn = agentId ? () => isTurnActive(agentId, turnId) : undefined;
+  let target = null;
+
+  try {
+    if (!(await cdpAlive(p))) {
+      return { ok: false, stage: 'not-connected', error: 'The Doubao client is not reachable over CDP, so the existing result could not be read.' };
+    }
+    target = await createTaskTarget(p);
+    await target.s.send('Page.navigate', { url: `doubao://doubao-chat/chat/${conversationId}` });
+    const s = target.s;
+    await waitForComposer(s, Math.max(1, Math.min(45000, deadline - Date.now())));
+    checkTurnOwnership(isCurrentTurn);
+    await waitForConversation(s, conversationId, Math.max(1, Math.min(25000, deadline - Date.now())));
+
+    let st = await readState(s);
+    let candidate = st.text || '';
+    let stablePolls = 0;
+    let sawDisabled = st.sendBtn === 'disabled';
+    const started = Date.now();
+
+    while (Date.now() < deadline) {
+      await sleep(400);
+      checkTurnOwnership(isCurrentTurn);
+      st = await readState(s);
+      try { onProgress?.({ phase: 'reobserving', conversationId, elapsedMs: Date.now() - started }); } catch { /* ignore */ }
+
+      if (st.loadingCount > 0 || st.sendBtn === 'disabled' || st.stopVisible) {
+        stablePolls = 0;
+        if (st.sendBtn === 'disabled') sawDisabled = true;
+        continue;
+      }
+      const text = st.text || '';
+      if (!text) { stablePolls = 0; continue; }
+      if (text !== candidate) { candidate = text; stablePolls = 0; }
+      stablePolls += 1;
+
+      if (isTurnSettled({
+        loadingCount: st.loadingCount,
+        stopVisible: st.stopVisible,
+        text: candidate,
+        sendBtn: st.sendBtn,
+        // A resumed conversation proves the turn happened; the answer we read is
+        // the settled last reply. No send is in flight from this process.
+        sawActive: true,
+        sawDisabled,
+        stablePolls,
+      })) {
+        return {
+          ok: true, settled: true, text: candidate, conversationId: st.conversationId || conversationId,
+          stillRunning: false, recvCount: st.recvCount, url: st.url, elapsedMs: Date.now() - started,
+        };
+      }
+    }
+
+    const stillRunning = Boolean(st && (st.loadingCount > 0 || st.sendBtn === 'disabled' || st.stopVisible));
+    return {
+      ok: true, settled: false, stillRunning,
+      text: candidate || st?.text || null,
+      conversationId: st?.conversationId || conversationId,
+      recvCount: st?.recvCount ?? null, url: st?.url, elapsedMs: Date.now() - started,
+    };
+  } catch (err) {
+    if (err?.code === 'turn-superseded') throw err;
+    return { ok: false, stage: err?.code || 'exception', error: String(err?.message || err) };
+  } finally {
+    if (target) await closeTarget(p, target.targetId, target.s);
     try { target?.browser?.close(); } catch { /* ignore */ }
   }
 }

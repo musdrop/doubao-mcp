@@ -33,13 +33,15 @@ node cli.mjs doctor
 
 ## 使用流程
 
-1. 用 `spawn` 派发，传入完整指令、已存在的绝对工作目录 `cwd` 和项目标识 `owner`。长任务建议 `async: true`。
+1. 用 `spawn` 派发，传入完整指令、已存在的绝对工作目录 `cwd` 和项目标识 `owner`。
 2. 保存 `agentId` 和 `turnId`，用 `wait_for_agent` 或 `agent_status` 跟进。
 3. 从 `text` 读取结果；状态为 `needs_input` 时读取 `lastQuestion`，用 `send_message` 回答并续接。
 
 后续调用始终使用相同的 `owner`。每个任务都必须跟踪到结果、提问或明确异常；单次等待超时后继续跟进，不提供取消工具。
 
-共 9 个工具：`spawn`、`send_message`、`wait_for_agent`、`agent_status`、`list_agents`、`status`、`connect`、`get_config`、`configure`。
+任务没有总时限：子代理无法被终止，必须跑完。同步 `spawn` / `send_message` 最多等 `syncWaitMs`（默认 180 秒），之后返回 `status: working`，本轮继续在后台 worker 运行；用 `wait_for_agent` / `agent_status` 继续跟进。`agent_status` 在运行中返回**最新的完整回复**以及 `turnActive`、`workerAlive`、`lastObservedAt`、`elapsedMs` 等存活字段。只读的 `read_result` 可重新读取既有会话，用于恢复迟到结果，绝不重发。
+
+共 10 个工具：`spawn`、`send_message`、`wait_for_agent`、`read_result`、`list_agents`、`agent_status`、`status`、`connect`、`get_config`、`configure`。
 
 ## 文档
 
@@ -50,11 +52,11 @@ node cli.mjs doctor
 ## 项目结构
 
 ```
-server.mjs        stdio MCP 入口与 9 个工具
+server.mjs        stdio MCP 入口与 10 个工具
 cli.mjs           doctor / 配置命令行
 run-turn.mjs      单轮执行器
 src/              CDP 驱动、状态库、配置与结果日志
-test/             13 套离线与在线验证
+test/             15 套离线与在线验证
 docs/             使用、实现与开发文档
 ```
 

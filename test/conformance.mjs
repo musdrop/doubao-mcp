@@ -46,7 +46,7 @@ check('advertises resources', initNew.result?.capabilities?.resources !== undefi
 // 5. Tool list is complete and each tool has a schema.
 const list = await send('tools/list', {});
 const names = (list.result?.tools || []).map(t => t.name);
-const expected = ['spawn', 'send_message', 'wait_for_agent', 'list_agents', 'agent_status', 'status', 'connect', 'get_config', 'configure'];
+const expected = ['spawn', 'send_message', 'wait_for_agent', 'read_result', 'list_agents', 'agent_status', 'status', 'connect', 'get_config', 'configure'];
 check('tools/list returns every tool', expected.every(n => names.includes(n)), names.join(', '));
 check('every tool has an object schema', (list.result?.tools || []).every(t => t.inputSchema?.type === 'object'));
 

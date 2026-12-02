@@ -15,11 +15,13 @@ fs.writeFileSync(path.join(app,'src','cdp-doubao.mjs'),`
 import {buildChildPrompt} from './provider-doubao.mjs';
 export async function safeStatus(){return {ready:true,modeText:'本地电脑',modelText:'simulated'};}
 export async function connectDoubao(){return {ok:true,action:'already-connected',status:await safeStatus()};}
-export async function runDoubaoGui({task,cwd,conversationId,config}){
+export async function reobserveConversation({conversationId}){return {ok:true,settled:true,text:'RECOVERED: '+conversationId,conversationId};}
+export async function runDoubaoGui({task,cwd,conversationId,config,dispatchKey}){
  if(!buildChildPrompt(task,cwd,config).includes('Working directory: '+cwd))throw new Error('missing directory');
  const tag=config.reporting.askParentTag;
  return {ok:true,text:task==='ASK'?'<<'+tag+'>> Choose A or B? <</'+tag+'>>':(conversationId?'CONTINUED: ':'RESULT: ')+task,
- conversationId:conversationId||'123456',cwd,model:'simulated',mode:{modeText:'本地电脑'},resumable:true};
+ conversationId:conversationId||'123456',cwd,model:'simulated',mode:{modeText:'本地电脑'},resumable:true,
+ dispatch:dispatchKey?{key:dispatchKey,state:'confirmed'}:null,mayHaveBeenSent:true};
 }
 `);
 const clients=[];
@@ -43,7 +45,7 @@ function fields(r,{status,text=null,question=null}){
 }
 try{
   const a=await open('generic-agent-a');
-  assert.equal((await a.send('tools/list',{})).result.tools.length,9);
+  assert.equal((await a.send('tools/list',{})).result.tools.length,10);
   await call(a,'configure',{executablePath:process.execPath,askParentTag:'PARENT'});
   assert.equal((await call(a,'get_config')).config.reporting.askParentTag,'PARENT');
   assert.equal((await call(a,'status')).ready,true);
@@ -61,6 +63,22 @@ try{
   assert.equal(detail.id,detail.agentId);
   assert.equal(detail.lastReply,detail.text,'legacy result alias remains readable');
   console.log('PASS synchronous spawn, follow-up and status use the same result fields');
+
+  // read_result re-reads an existing turn WITHOUT sending, and an idempotency key
+  // makes a caller-side retry a no-op instead of a second dispatch.
+  const reread=await call(a,'read_result',{owner,agentId:sync.agentId});
+  assert.equal(reread.recovered,true);
+  assert.equal(reread.mayHaveBeenSent,true);
+  assert.match(reread.text,/RECOVERED/);
+  const first=await call(a,'send_message',{owner,agentId:sync.agentId,message:'idem',idempotencyKey:'K-1'});
+  const replay=await call(a,'send_message',{owner,agentId:sync.agentId,message:'idem',idempotencyKey:'K-1'});
+  assert.equal(replay.deduplicated,true);
+  assert.equal(replay.turnId,first.turnId);
+  const dupA=await call(a,'spawn',{owner,cwd:app,task:'dup',idempotencyKey:'K-2'});
+  const dupB=await call(a,'spawn',{owner,cwd:app,task:'dup',idempotencyKey:'K-2'});
+  assert.equal(dupB.deduplicated,true);
+  assert.equal(dupB.agentId,dupA.agentId,'a replayed spawn must not create a second child');
+  console.log('PASS read_result recovers read-only and one idempotency key dispatches once');
 
   const asyncTask=await call(a,'spawn',{owner,cwd:app,task:'async hello',async:true,label:'async'});
   fields(asyncTask,{status:'working'});

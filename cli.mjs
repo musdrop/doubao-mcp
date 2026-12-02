@@ -48,7 +48,9 @@ async function doctor() {
 
   push('config file', configFilePath());
   push('agent store', agentsStorePath());
-  push('turnTimeoutMs', String(cfg.doubao.turnTimeoutMs));
+  push('turnTimeoutMs', `${cfg.doubao.turnTimeoutMs}${cfg.doubao.turnTimeoutMs === 0 ? ' (no limit)' : ''}`);
+  push('syncWaitMs', String(cfg.doubao.syncWaitMs));
+  push('stallMs', String(cfg.doubao.stallMs));
 
   let verdict;
   if (missing.length) verdict = 'BROKEN — module files are missing';
@@ -116,7 +118,7 @@ if (cmd === 'doctor') {
   console.log('                                   (pass @file.json when the shell mangles quotes)');
   console.log('');
   console.log('The MCP server itself is server.mjs (stdio). Tools:');
-  for (const t of ['spawn', 'send_message', 'wait_for_agent', 'list_agents', 'agent_status', 'status', 'connect', 'get_config', 'configure']) {
+  for (const t of ['spawn', 'send_message', 'wait_for_agent', 'read_result', 'list_agents', 'agent_status', 'status', 'connect', 'get_config', 'configure']) {
     console.log(`  ${t}`);
   }
 }

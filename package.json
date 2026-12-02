@@ -1,6 +1,6 @@
 {
   "name": "doubao-mcp",
-  "version": "2.3.0",
+  "version": "2.4.0",
   "description": "Standalone MCP server that turns the Doubao (豆包) desktop client into persistent child agents: delegate tasks, continue them across turns, run them asynchronously. Works with any MCP client.",
   "type": "module",
   "license": "MIT",
@@ -14,7 +14,7 @@
     "doubao-mcp": "./cli.mjs"
   },
   "scripts": {
-    "test": "node test/normal-flow.mjs && node test/send.mjs && node test/settle.mjs && node test/needs-input.mjs && node test/tracking.mjs && node test/hardening.mjs && node test/review-fixes.mjs && node test/reliability.mjs && node test/review-round2.mjs && node test/features.mjs && node test/p1-results.mjs && node test/conformance.mjs && node test/regressions.mjs",
+    "test": "node test/normal-flow.mjs && node test/detach.mjs && node test/send.mjs && node test/dispatch.mjs && node test/settle.mjs && node test/needs-input.mjs && node test/tracking.mjs && node test/hardening.mjs && node test/review-fixes.mjs && node test/reliability.mjs && node test/review-round2.mjs && node test/features.mjs && node test/p1-results.mjs && node test/conformance.mjs && node test/regressions.mjs",
     "test:settle": "node test/settle.mjs",
     "test:hardening": "node test/hardening.mjs",
     "test:needs-input": "node test/needs-input.mjs",

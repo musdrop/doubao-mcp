@@ -18,7 +18,7 @@ const decode=r=>{assert.equal(r.error,undefined);assert.ok(!r.result.isError);re
 try {
   await client.send('initialize',{protocolVersion:'2025-11-25',capabilities:{},clientInfo:{name:'tracking',version:'1'}});
   const tools=(await client.send('tools/list',{})).result.tools;
-  assert.equal(tools.length,9);
+  assert.equal(tools.length,10);
   assert.ok(!tools.some(t=>t.name==='cancel_agent'));
   assert.equal(typeof store.markCancelled,'undefined');
   console.log('PASS cancellation is absent from the MCP tools and state API');

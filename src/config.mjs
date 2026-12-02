@@ -15,8 +15,26 @@ const DEFAULTS = {
     executablePath: '',
     /** CDP port the client is driven on. */
     cdpPort: 9223,
-    /** How long one turn may wait for the reply to settle. */
-    turnTimeoutMs: 900000,
+    /**
+     * How long a worker keeps OBSERVING one turn. 0 means no limit: as long as
+     * the page shows the turn still generating, the worker keeps waiting, because
+     * there is no way to terminate the child and it must run to completion.
+     * A non-zero value is only a safety ceiling for a wedged page.
+     */
+    turnTimeoutMs: 0,
+    /**
+     * How long a synchronous spawn/send_message waits before returning
+     * `status:"working"` and leaving the turn to its detached worker. The turn is
+     * NOT cancelled; callers continue with wait_for_agent / agent_status.
+     */
+    syncWaitMs: 180000,
+    /**
+     * No-activity watchdog for a sent turn: if the client shows neither active
+     * generation nor a new reply for this long, stop observing and report an
+     * unknown result. A visibly running turn resets it, so this is not a task
+     * time limit. 0 is treated as the built-in 120s.
+     */
+    stallMs: 120000,
   },
   reporting: {
     askParentTag: 'ASK_PARENT',
@@ -37,7 +55,9 @@ function normalize(raw) {
   delete doubao.newConversationPerTask;
   delete reporting.requireFinalSummary;
   if(!Number.isInteger(doubao.cdpPort)||doubao.cdpPort<1||doubao.cdpPort>65535)throw new Error('cdpPort must be an integer between 1 and 65535');
-  if(!Number.isFinite(doubao.turnTimeoutMs)||doubao.turnTimeoutMs<1000)throw new Error('turnTimeoutMs must be >= 1000');
+  if(!Number.isFinite(doubao.turnTimeoutMs)||doubao.turnTimeoutMs<0)throw new Error('turnTimeoutMs must be >= 0 (0 means no limit)');
+  if(!Number.isFinite(doubao.syncWaitMs)||doubao.syncWaitMs<1000)throw new Error('syncWaitMs must be >= 1000');
+  if(!Number.isFinite(doubao.stallMs)||doubao.stallMs<0)throw new Error('stallMs must be >= 0');
   if(typeof doubao.executablePath!=='string')throw new Error('executablePath must be a string');
   if(typeof reporting.askParentTag!=='string'||!reporting.askParentTag.trim())throw new Error('askParentTag must be nonempty');
   return {doubao,reporting};

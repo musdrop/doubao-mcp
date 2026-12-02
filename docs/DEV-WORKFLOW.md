@@ -16,17 +16,21 @@ npm test
 node test/normal-flow.mjs
 ```
 
-默认测试命令共 13 套。regressions 在线分支会向真实豆包发送测试任务；只做离线验证时使用：
+默认测试命令共 15 套。regressions 在线分支会向真实豆包发送测试任务；只做离线验证时使用：
 
 ```powershell
 $env:DOUBAO_TEST_OFFLINE='1'
 npm test
 ```
 
+在线用例可能被客户端验证挑战或网络错误挡住（会返回 `client-verification-required` / `client-network-error`，不会伪装成功）；遇到时先手动恢复客户端，再重跑。
+
 | 测试文件 | 覆盖内容 |
 |---|---|
-| normal-flow.mjs | 正常同步/异步派发、统一字段、提问和回答续接、独立 Agent 客户端及重新连接。 |
+| normal-flow.mjs | 正常同步/异步派发、统一字段、提问和回答续接、只读恢复与幂等键、独立 Agent 客户端及重新连接。 |
+| detach.mjs | 长任务超过 syncWaitMs 后自动转后台、运行中最新回复可见、最终结果可收取。 |
 | send.mjs | 执行实际注入脚本，验证富文本多行内容只填写并发送一次、原文不被改写。 |
+| dispatch.mjs | 单次点击、计数滞后不重发、验证/网络拦截、无活动看门狗、local_ 会话 ID、未决轮次防重派。 |
 | conformance.mjs | stdio 初始化、工具发现和协议响应。 |
 | needs-input.mjs | 提问标记解析与提问状态回传。 |
 | tracking.mjs | 无取消入口、等待超时不放弃任务、终态收取。 |

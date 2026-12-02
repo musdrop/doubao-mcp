@@ -21,7 +21,7 @@ import fs from 'node:fs';
 import { resultMetadata } from './src/result-metadata.mjs';
 import { loadConfig } from './src/config.mjs';
 import { runDoubaoGui } from './src/cdp-doubao.mjs';
-import { commitResult, attachWorker, heartbeat, getAgent, recordSeenConversation } from './src/agent-store.mjs';
+import { commitResult, attachWorker, heartbeat, getAgent, recordSeenConversation, recordLive, failureStatus } from './src/agent-store.mjs';
 
 const specPath = process.argv[2];
 if (!specPath) {
@@ -38,7 +38,7 @@ try {
 }
 
 let cfg;
-const { agentId, turnId, owner, task, cwd, conversationId, timeoutMs } = spec;
+const { agentId, turnId, owner, task, cwd, conversationId, timeoutMs, dispatchKey } = spec;
 
 if (!agentId) {
   process.stderr.write('run-turn: spec has no agentId\n');
@@ -105,24 +105,43 @@ try {
     conversationId,
     owner: owner || 'default',
     agentId, turnId,
+    ...(dispatchKey ? { dispatchKey } : {}),
     onProgress: (p) => {
       try {
         heartbeat(agentId, turnId);
         // Persist the conversation id the moment it is known, so an exit before
         // the final result still leaves a resumable handle.
         if (p?.conversationId) recordSeenConversation(agentId, p.conversationId, turnId);
+        // Persist the in-progress reply so the parent can see what the child is
+        // doing while it works, not only after it finishes.
+        if (p?.phase === 'reply') {
+          recordLive(agentId, {
+            text: p.text,
+            loadingCount: p.loading ?? 0,
+            sendBtn: p.sendBtn ?? null,
+            stopVisible: Boolean(p.stopVisible),
+            conversationId: p.conversationId,
+            phase: 'reply',
+            turnId,
+          });
+        }
       } catch { /* ignore */ }
       if (p?.phase) process.stderr.write(`run-turn: ${JSON.stringify({ ...p, agentId })}\n`);
     },
   });
   finish({
     ok: r.ok,
+    // A timeout or an unconfirmed send is NOT a failure: record its real status so
+    // a later reader re-reads the answer instead of re-dispatching the task.
+    status: r.ok ? null : failureStatus(r),
     reply: r.text,
     error: r.error,
     partial: r.partialText,
     conversationId: r.conversationId || conversationId,
     cwd,
     model: r.model,
+    dispatch: r.dispatch ?? null,
+    mayHaveBeenSent: r.ok || Boolean(r.mayHaveBeenSent),
     metadata: resultMetadata(r),
   });
 } catch (err) {
