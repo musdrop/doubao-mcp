@@ -37,98 +37,104 @@ const SUPPORTED_VERSIONS = ['2026-07-28', '2025-11-25', '2025-06-18', '2025-03-2
 
 const SELF_DIR = path.dirname(fileURLToPath(import.meta.url));
 
+/**
+ * Server-level guidance shown to every MCP client in `initialize`.
+ *
+ * Scope rule: this text carries ONLY cross-tool decisions a caller must get right
+ * before it can use any single tool. Anything that belongs to one tool lives in
+ * that tool's description; anything a maintainer needs lives in docs/. Keeping the
+ * three layers separate avoids the previous design, where the same rules were
+ * stated in instructions AND in tool descriptions AND in property descriptions,
+ * so the model read ~12k characters of overlapping text and still missed rules.
+ */
 const SERVER_INSTRUCTIONS = [
-  'This server turns the Doubao (豆包) desktop client into persistent child agents.',
+  'This server drives the Doubao (豆包) desktop client, exposing it as persistent child agents that run on this machine.',
   '',
-  'OWNERSHIP — read this first:',
-  'Task tools use an `owner` string naming the calling workspace or client, for example',
-  '"codex/my-project" or "dsh/report-task". Child agents are scoped to their owner: list_agents only',
-  'returns that owner agents, and label lookups only search within it. Use one stable owner per',
-  'project so your children stay yours and you never see another workspace children.',
-  'Always pass the SAME owner to follow-up calls, including calls by agentId. Omitted owner means',
-  'the default namespace only; it never searches other projects.',
+  'OWNER',
+  'Pass one stable `owner` per project on EVERY call, e.g. "codex/my-project". Children are scoped',
+  'to it: list_agents and label lookups only see that owner. An omitted owner uses the `default`',
+  'namespace only, never another project. Keep the same owner on follow-up calls, including by agentId.',
   '',
-  'CONNECTION — check before delegating:',
-  '1. Call status. It is read-only and never starts, stops, or touches the client.',
-  '2. If status reports ready:true, continue.',
-  '3. If the client is found but not listening, it must be restarted with its debugging port: ask the',
-  '   user for permission, and only then call connect.',
-  '4. If the client was not found, ask the user for the absolute path to Doubao.exe, save it with',
-  '   configure { executablePath }, then status again, then connect.',
+  'BEFORE DELEGATING',
+  'Call `status` first; it is read-only. If it is not ready, ask the user before calling `connect` —',
+  'connect restarts the client and CLOSES the window they have open. If the client cannot be found,',
+  'ask for the absolute path to Doubao.exe, save it with `configure { executablePath }`, then `status`,',
+  'then `connect`.',
   '',
-  'CHILD AGENTS — they persist:',
-  '- spawn starts a NEW child in its own 工作 conversation and returns an agentId. Keep that id.',
-  '- send_message sends another instruction to an EXISTING child: it reopens that conversation, so',
-  '  everything the child already read, decided and changed is still there. Prefer this over spawning',
-  '  again for follow-up work, corrections, or answering a question the child raised.',
-  '- A child that reports a problem or a question is not finished. Reply with send_message.',
-  '- A child that asks you something returns status "needs_input" and the question in lastQuestion;',
-  '  answer it with send_message. Sending a new message clears the question.',
-  '- list_agents and agent_status show what exists. wait_for_agent blocks until a child finishes.',
-  '- Read full replies from text and parent questions from lastQuestion in spawn, send_message,',
-  '  wait_for_agent and agent_status. These fields are null when unavailable. Identify a child by',
-  '  agentId. list_agents returns textPreview instead of the full reply.',
-  '- Every dispatched task may have lasting effects. Keep following each task until it returns',
-  '  a result, a parent question, or an explicit failure. There is no cancellation or abandon tool.',
-  '- A wait_for_agent timeout only ends that wait call. The task is still tracked: wait or poll',
-  '  again while it is working. Do not drop a task or repeat its dispatch because a wait timed out.',
-  '- While a child is working, text / partialReply hold its LATEST FULL message so far (intermediate',
-  '  messages and tool/progress updates included). Use agent_status to see what it is doing now.',
-  '  turnActive, workerAlive, lastObservedAt and elapsedMs tell you whether it is genuinely running.',
+  'CREATING VS CONTINUING',
+  '- `spawn` creates a NEW child; `send_message` continues an EXISTING one and keeps everything it has',
+  '  already read and decided. Prefer send_message for follow-ups, corrections, and answers.',
+  '- A child that reports a problem or asks a question is NOT finished — reply with `send_message`',
+  '  rather than spawning again.',
+  '- A child has none of your context and inherits almost none of your instructions: write each brief',
+  '  as a complete standalone instruction. The fixed wrapper it receives only states its working',
+  '  directory, that your tools are unavailable to it, that it must not claim success without evidence,',
+  '  and the question marker. Everything else — what to do, what it may touch, and what the reply must',
+  '  contain or look like — is YOUR job to specify in task/message. Nothing imposes a reply format on',
+  '  its own.',
+  '- Follow every task to a result, a question, or an explicit failure. There is no cancel tool, so a',
+  '  dispatched task cannot be stopped.',
   '',
-  'LONG TASKS — there is no task deadline:',
-  '- A child runs to completion because it cannot be cancelled. spawn/send_message do NOT wait for',
-  '  the whole task: after syncWaitMs they return status "working" and the turn continues in a',
-  '  detached worker. Keep calling wait_for_agent (short waits) or agent_status until it settles.',
-  '- turnTimeoutMs defaults to 0 (no limit). It is only a safety ceiling for a wedged page, never an',
-  '  execution limit: reaching it does not stop the child and does not mean the child failed.',
+  'WAITING — use short waits, repeatedly',
+  '- spawn/send_message do NOT block for the whole task: after syncWaitMs they return',
+  '  status:"working" and the turn keeps running in a detached worker. Or pass async:true to return',
+  '  immediately.',
+  '- Keep following with short `wait_for_agent` waits (30–55s) or `agent_status`. NEVER ask for a huge',
+  '  waitMs (180000+): that exceeds the MCP client own request budget, so the CLIENT times out and',
+  '  returns nothing at all, which looks like failure while the child is fine.',
+  '- A wait timing out (`timedOut:true`) cancels and fails NOTHING. Simply call it again.',
+  '- While a child works, `text` is its latest full message so far; turnActive / workerAlive /',
+  '  lastObservedAt / elapsedMs tell you whether it is genuinely running.',
   '',
-  'DELIVERY AND UNCERTAINTY — do NOT resend:',
-  '- status "working" means a turn is actually running. status "idle" / "needs_input" are confirmed',
-  '  results. status "error" is a definitive failure in which the task did not run.',
-  '- status "pending_result" means the task WAS sent but observation ended before the reply settled',
-  '  (only possible with a non-zero safety ceiling). It is NOT a failure: call read_result.',
-  '- status "unconfirmed" means a send was clicked but the client never confirmed it, so it may or',
-  '  may not have been submitted. NEVER resend in this state. Call read_result first; only if it',
-  '  shows the instruction never arrived may you pass force:true to send_message.',
-  '- read_result re-opens the child own conversation and reads the existing reply. It sends nothing.',
+  'NEVER RESEND A TASK THAT MAY HAVE BEEN SENT',
+  '- `idle` / `needs_input` are confirmed results. `working` is genuinely running.',
+  '- `pending_result`: the task WAS sent but observation ended before the reply settled. Not a',
+  '  failure — `read_result` recovers it.',
+  '- `unconfirmed`: a send was clicked but never confirmed, so it may or may not have been submitted.',
+  '  NEVER resend. Call `read_result` first; only if it proves nothing arrived use `force:true`.',
+  '- `error`: read `lastError`. If it states the task was already sent (worker died mid-turn), the work',
+  '  may still exist — `read_result` can recover it. Only re-spawn when nothing was sent.',
+  '- `read_result` is read-only: it reopens the child own conversation and never sends anything.',
+  '- Safe retries: pass the same `idempotencyKey` to spawn/send_message and the existing turn is',
+  '  returned instead of dispatching a duplicate.',
   '',
-  'DEDUPLICATION: pass idempotencyKey to spawn or send_message. Repeating the same key returns the',
-  'turn already started instead of dispatching the task again, so a caller-side retry is safe.',
-  '',
-  'ASYNC: pass async:true to spawn or send_message to return immediately while the child works in a',
-  'detached background process. Collect the result with wait_for_agent (blocks) or agent_status.',
-  'A child that fails or whose worker process dies is reported with status "error" and lastError; it',
-  'will never stay "working" after its process is gone.',
-  '',
-  'CONCURRENCY: each turn drives its own page target inside the Doubao client, so several children can',
-  'run at the same time. Completion uses observed UI controls and, where necessary, a conservative',
-  'quiet window (normally about 10 seconds, 20 for preamble-like text). It is a heuristic, not an',
-  'authoritative end event. The user window is never switched or taken over.',
-  '',
-  'The child has none of your context: write each brief as a complete standalone instruction, and',
-  'always pass cwd (the current working directory). One task per message.',
+  'DO NOT DRIVE THE CLIENT YOURSELF',
+  'Each child owns its own page. Clicking conversation titles, switching conversations, or running',
+  'raw CDP / hand-written scripts can move the transcript a worker is reading and attribute another',
+  'conversation reply to the wrong child. Collect every result through wait_for_agent, agent_status,',
+  'or read_result only.',
 ].join('\n');
 
 const OWNER_SCHEMA = {
   type: 'string',
-  description: 'Namespace for this caller, e.g. "codex/my-project" or "dsh/report-task". Children are scoped to it; keep it stable per project.',
+  description: 'Project namespace, e.g. "codex/my-project". Must match on every call for the same project; children are scoped to it.',
+};
+
+// Shared property descriptions. `timeoutMs` and `idempotencyKey` mean the same thing
+// on spawn and send_message, so define each once instead of restating it per tool.
+const OBSERVE_CEILING = {
+  type: 'number',
+  description: 'Safety ceiling for observing this turn, in ms. Never cancels the child; omit to use turnTimeoutMs (0 = no limit).',
+};
+const IDEMPOTENCY_KEY = {
+  type: 'string',
+  description: 'Caller retry key. Repeating the same key returns the already-started turn instead of dispatching a duplicate.',
 };
 
 const TOOLS = [
   {
     name: 'spawn',
-    description: 'Start a NEW persistent child agent: a fresh 工作 conversation in the Doubao desktop client, working in 本地电脑 mode inside cwd with its own tools and model. Returns an agentId; keep it and use send_message to continue that same child later so its accumulated context is not wasted. Long tasks are not cut off: after syncWaitMs a synchronous call returns status "working" and you follow it with wait_for_agent / agent_status.',
+    description: 'Start a NEW persistent child agent in its own 工作 conversation on this machine, running with Doubao own tools and model. Returns an agentId (keep it) plus turnId. A synchronous call returns status "working" after syncWaitMs and the turn continues in a detached worker — follow it with wait_for_agent / agent_status. To continue this child later, use send_message rather than spawning again.',
     inputSchema: {
       type: 'object',
       properties: {
-        task: { type: 'string', description: 'Complete standalone task brief: goal, constraints, files to touch, and what to report back. The child cannot see your conversation.' },
+        task: { type: 'string', description: 'Complete standalone task brief. The child cannot see your conversation and gets no instruction format from this server, so state everything here: goal, working scope and constraints (say explicitly if it is read-only), how to verify, and what the reply must contain. Whatever you omit, the child decides for itself.' },
         cwd: { type: 'string', description: 'Absolute working directory for the task.' },
         owner: OWNER_SCHEMA,
         label: { type: 'string', description: 'Short label for this child within your owner namespace, e.g. "report-writer".' },
-        async: { type: 'boolean', description: 'Return immediately with the agentId and run the task in a detached background process. Defaults to false.' },
-        timeoutMs: { type: 'number', description: 'Optional safety ceiling for observing this turn, in ms. The child runs to completion regardless; this does not cancel it. Omit to use the configured value (0 = no limit).' },
-        idempotencyKey: { type: 'string', description: 'Optional caller-defined key. Repeating the same key returns the turn already started instead of dispatching the same task twice.' },
+        async: { type: 'boolean', description: 'Return immediately with the agentId; the turn runs in a detached worker. Defaults to false.' },
+        timeoutMs: OBSERVE_CEILING,
+        idempotencyKey: IDEMPOTENCY_KEY,
       },
       required: ['task', 'cwd', 'owner'],
       additionalProperties: false,
@@ -136,19 +142,19 @@ const TOOLS = [
   },
   {
     name: 'send_message',
-    description: 'Send another instruction to an EXISTING child agent. It reopens that child 工作 conversation and sends the message there, so everything the child already read, decided and changed is still in its context. Use this for follow-ups, corrections, and answers to a question the child asked. Long turns are not cut off: after syncWaitMs it returns status "working" and the turn continues in the background.',
+    description: 'Send another instruction to an EXISTING child. It reopens that child 工作 conversation, so everything the child already read and decided is still in context — prefer this over spawning again for follow-ups, corrections, and answers to a question. Starts a NEW turn (new turnId); a synchronous call returns status "working" after syncWaitMs and the turn continues in a detached worker.',
     inputSchema: {
       type: 'object',
       properties: {
         agentId: { type: 'string', description: 'Id returned by spawn. Preferred.' },
         owner: OWNER_SCHEMA,
         label: { type: 'string', description: 'Label given at spawn, searched within your owner namespace.' },
-        message: { type: 'string', description: 'The instruction to send, written as a complete message.' },
+        message: { type: 'string', description: 'The instruction to send. The child keeps its earlier context, so this can be terse — but any reply requirement still has to be stated here, since this server imposes no reply format.' },
         cwd: { type: 'string', description: 'Override the working directory for this turn.' },
-        async: { type: 'boolean', description: 'Return immediately and run the turn in a detached background process.' },
-        timeoutMs: { type: 'number', description: 'Optional safety ceiling for observing this turn, in ms. The child runs to completion regardless; this does not cancel it. Omit to use the configured value (0 = no limit).' },
-        idempotencyKey: { type: 'string', description: 'Optional caller-defined key. Repeating the same key returns the turn already started instead of dispatching the same message twice.' },
-        force: { type: 'boolean', description: 'Allow a new send even though the previous turn ended unconfirmed/pending_result. Only use after read_result showed nothing was delivered.' },
+        async: { type: 'boolean', description: 'Return immediately; the turn runs in a detached worker.' },
+        timeoutMs: OBSERVE_CEILING,
+        idempotencyKey: IDEMPOTENCY_KEY,
+        force: { type: 'boolean', description: 'Allow a new send despite a previous unconfirmed/pending_result turn. Use ONLY after read_result proved nothing was delivered.' },
       },
       required: ['message'],
       additionalProperties: false,
@@ -156,28 +162,28 @@ const TOOLS = [
   },
   {
     name: 'read_result',
-    description: 'Re-read the LAST reply of an existing child conversation WITHOUT sending anything. This is the recovery path for a turn whose result was not collected (status pending_result) or whose send was unconfirmed (status unconfirmed). It never types, never clicks send, and never posts the instruction again.',
+    description: 'Read-only recovery: reopen the child stored conversation and read its last reply. Sends NOTHING — never types, never clicks send, never re-posts the instruction. Use it for status "pending_result", "unconfirmed", or an "error" whose lastError says the task was already sent.',
     inputSchema: {
       type: 'object',
       properties: {
         agentId: { type: 'string', description: 'Id returned by spawn.' },
         owner: OWNER_SCHEMA,
         label: { type: 'string', description: 'Label given at spawn.' },
-        waitMs: { type: 'number', description: 'How long to observe the existing conversation, in milliseconds. Defaults to 30000.' },
+        waitMs: { type: 'number', description: 'How long to observe the existing conversation, in milliseconds. Defaults to 30000 and is hard-capped to the client request budget.' },
       },
       additionalProperties: false,
     },
   },
   {
     name: 'wait_for_agent',
-    description: 'Block until a child agent finishes its current turn, or until waitMs elapses. While it is still working, text/partialReply contain the latest FULL reply observed so far and turnActive/workerAlive show it is genuinely running. A wait timeout does not cancel anything: call again to keep waiting.',
+    description: 'Block until the child current turn settles, or until waitMs elapses (capped at waitMaxMs, default 55s — prefer short repeated waits). Returns the same task fields as agent_status. While working, text/partialReply hold the latest full message so far. A timeout fails and cancels NOTHING; call again.',
     inputSchema: {
       type: 'object',
       properties: {
         agentId: { type: 'string', description: 'Id returned by spawn.' },
         owner: OWNER_SCHEMA,
         label: { type: 'string', description: 'Label given at spawn.' },
-        waitMs: { type: 'number', description: 'Maximum time to block, in milliseconds. Defaults to 120000.' },
+        waitMs: { type: 'number', description: 'Maximum time to block, in milliseconds. Defaults to 55000 and is hard-capped there (waitMaxMs), so prefer short repeated waits over one very long wait.' },
         turnId: { type: 'string', description: 'Optional turn to wait for, returned by spawn/send_message. A replacement is reported as superseded.' },
       },
       additionalProperties: false,
@@ -185,7 +191,7 @@ const TOOLS = [
   },
   {
     name: 'list_agents',
-    description: 'List the child agents belonging to your owner: id, label, status, working directory, turn count and a preview of the last reply.',
+    description: 'List the child agents of one owner, newest last: agentId, label, status, cwd, turns, turnId, conversationId, turnActive, lastObservedAt, lastQuestion, and textPreview (first 200 chars only — use agent_status for the full reply).',
     inputSchema: {
       type: 'object',
       properties: { owner: OWNER_SCHEMA },
@@ -195,7 +201,7 @@ const TOOLS = [
   },
   {
     name: 'agent_status',
-    description: 'Show one child agent in detail: agentId, status, the full reply in text (while working, the LATEST FULL message produced so far), the parent question in lastQuestion, the Doubao conversation id, and liveness fields (turnActive, workerAlive, lastObservedAt, elapsedMs). Non-blocking.',
+    description: 'Non-blocking snapshot of one child: status, the full reply in text (while working, the latest full message so far), lastQuestion, conversationId, and liveness — turnActive, workerAlive, heartbeatAgeMs, lastObservedAt, elapsedMs, stateKnown. stateKnown:false means the worker has not observed the page yet, so treat it as "no evidence" rather than "done".',
     inputSchema: {
       type: 'object',
       properties: {
@@ -224,7 +230,7 @@ const TOOLS = [
   },
   {
     name: 'get_config',
-    description: 'Show the server configuration (CDP port, wait budget, question marker) and the paths of the config and agent store. Contains no credentials.',
+    description: 'Read the persisted configuration (executablePath, cdpPort, turnTimeoutMs, syncWaitMs, syncWaitMaxMs, waitMaxMs, stallMs, askParentTag) plus the config and agent-store file paths. Contains no credentials.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
   {
@@ -237,6 +243,8 @@ const TOOLS = [
         cdpPort: { type: 'number', description: 'CDP port the Doubao client is driven on.' },
         turnTimeoutMs: { type: 'number', description: 'Safety ceiling for observing one turn, in milliseconds. 0 (default) means no limit: the child runs to completion. It is not an execution limit and never cancels the child.' },
         syncWaitMs: { type: 'number', description: 'How long a synchronous spawn/send_message waits before returning status "working", in milliseconds. The turn keeps running in the background.' },
+        syncWaitMaxMs: { type: 'number', description: 'Hard ceiling on any synchronous wait, in milliseconds. Sync calls never block longer than this, so the MCP client gets a working receipt instead of its own timeout error.' },
+        waitMaxMs: { type: 'number', description: 'Hard ceiling for wait_for_agent, in milliseconds. Keeps the tool return inside the MCP client request budget instead of letting the client time out with no result.' },
         stallMs: { type: 'number', description: 'No-activity watchdog for a sent turn, in milliseconds. A visibly running turn resets it; it only fires when the client shows no generation and no new reply. 0 = built-in 120s.' },
         askParentTag: { type: 'string', description: 'Marker the child uses to raise a question to the parent agent.' },
       },
@@ -346,6 +354,18 @@ function turnLiveness(rec) {
     // "done", read it as "no evidence yet".
     stateKnown: Boolean(rec.live?.at),
   };
+}
+
+/**
+ * Effective synchronous wait: capped so a tool call always returns `working`
+ * before the MCP client's own request timeout. A caller passing a large
+ * `timeoutMs` (intended as the worker's observation ceiling) must never turn a
+ * sync spawn into a client-side "Request timed out" with no usable receipt.
+ */
+function effectiveSyncWaitMs(cfg, requested) {
+  const base = Number.isFinite(requested) && requested > 0 ? Number(requested) : Number(cfg.doubao.syncWaitMs);
+  const cap = Number(cfg.doubao.syncWaitMaxMs) > 0 ? Number(cfg.doubao.syncWaitMaxMs) : 55000;
+  return Math.max(0, Math.min(base, cap));
 }
 
 /** Wait for a detached turn to settle, bounded by the sync-call budget. */
@@ -462,9 +482,10 @@ async function callTool(name, args) {
         });
       }
 
-      // A synchronous call waits only the sync budget. A long turn keeps running
-      // in its detached worker and is reported as `working`; it is never cut off.
-      const rec = await waitForTurnSettled(id, turnId, cfg.doubao.syncWaitMs);
+      // A synchronous call waits only the capped sync budget. A long turn keeps
+      // running in its detached worker and is reported as `working`; it is never
+      // cut off. The cap keeps us inside the MCP client's own request timeout.
+      const rec = await waitForTurnSettled(id, turnId, effectiveSyncWaitMs(cfg, timeoutMs));
       return turnResult(rec, { agentId: id, turnId, owner, label: label || null });
     }
 
@@ -544,14 +565,21 @@ async function callTool(name, args) {
         });
       }
 
-      const rec = await waitForTurnSettled(agent.id, turnId, cfg.doubao.syncWaitMs);
+      const rec = await waitForTurnSettled(agent.id, turnId, effectiveSyncWaitMs(cfg, timeoutMs));
       return turnResult(rec, { agentId: agent.id, turnId, owner: agent.owner || owner, label: agent.label });
     }
 
     case 'wait_for_agent': {
       const agent = resolveAgent({ agentId: args?.agentId, label: args?.label, owner });
       if (!agent) return errResult({ error: 'No such child agent for this owner.', hint: 'Call list_agents { owner }.' });
-      const waitMs = args?.waitMs ?? 120000;
+      // Cap the block to the MCP client's request budget. A caller asking for
+      // 300000ms used to make the CLIENT time out ("Request timed out") and return
+      // nothing at all; a short, honest `timedOut:true` response is far more useful
+      // and the caller simply calls wait_for_agent again to keep waiting.
+      const requestedWait = args?.waitMs ?? 120000;
+      let waitCap = 55000;
+      try { const c = loadConfig(); if (Number(c?.doubao?.waitMaxMs) > 0) waitCap = Number(c.doubao.waitMaxMs); } catch { /* keep safe default */ }
+      const waitMs = Math.max(0, Math.min(Number(requestedWait) || 0, waitCap));
       const turnId = args?.turnId ?? agent.turnId;
       const deadline = Date.now() + waitMs;
       let current = getAgent(agent.id);
@@ -656,7 +684,13 @@ async function callTool(name, args) {
           hint: 'Call wait_for_agent (or agent_status) instead. read_result is for turns whose observation already ended.',
         });
       }
-      const waitMs = args?.waitMs ?? 30000;
+      // Cap the observation the same way wait_for_agent is capped: a caller that
+      // asks for a long waitMs would otherwise make the MCP CLIENT time out and
+      // return nothing at all for a recovery call that was working fine.
+      const requestedReread = args?.waitMs ?? 30000;
+      let rereadCap = 55000;
+      try { const c = loadConfig(); if (Number(c?.doubao?.waitMaxMs) > 0) rereadCap = Number(c.doubao.waitMaxMs); } catch { /* keep safe default */ }
+      const waitMs = Math.max(5000, Math.min(Number(requestedReread) || 0, rereadCap));
       const r = await reobserveConversation({
         conversationId: agent.conversationId,
         config: cfg,
@@ -739,6 +773,8 @@ async function callTool(name, args) {
       if (fields.cdpPort !== undefined) next.doubao.cdpPort = fields.cdpPort;
       if (fields.turnTimeoutMs !== undefined) next.doubao.turnTimeoutMs = fields.turnTimeoutMs;
       if (fields.syncWaitMs !== undefined) next.doubao.syncWaitMs = fields.syncWaitMs;
+      if (fields.syncWaitMaxMs !== undefined) next.doubao.syncWaitMaxMs = fields.syncWaitMaxMs;
+      if (fields.waitMaxMs !== undefined) next.doubao.waitMaxMs = fields.waitMaxMs;
       if (fields.stallMs !== undefined) next.doubao.stallMs = fields.stallMs;
       if (fields.askParentTag !== undefined) next.reporting.askParentTag = fields.askParentTag;
       const saved = saveConfig(next);

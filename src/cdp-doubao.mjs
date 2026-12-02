@@ -32,6 +32,11 @@
  *                                                    active turn is streaming)
  *   [data-testid=send_message] / [data-testid=receive_message]  user / assistant rows
  *   [data-testid=message_text_content]               the ANSWER text only
+ *   [data-testid=preamble-elapsed-timer]             per-turn elapsed counter:
+ *                                                    "已处理 N 秒" while generating
+ *                                                    (keeps ticking through tool
+ *                                                    gaps), "共用时 N 秒" when done.
+ *                                                    Read from the LAST row only.
  *   [data-testid=message_action_bar]                 row footer; appears early,
  *                                                    so it is NOT a done signal
  *   [data-testid=message_loading]                    the streaming indicator
@@ -40,7 +45,7 @@
 import { connectDoubaoChat, getTargets, CdpSession, closePageTarget } from './cdp.mjs';
 import { buildChildPrompt } from './provider-doubao.mjs';
 import { findClient, cdpAlive } from './client-locator.mjs';
-import { orphanPageTargets, isOrphanPageTarget, recordPageTarget, clearPageTarget, isTurnActive } from './agent-store.mjs';
+import { orphanPageTargets, isOrphanPageTarget, recordPageTarget, clearPageTarget, isTurnActive, isTurnCurrent } from './agent-store.mjs';
 
 const SEL = {
   editor: '[data-testid=chat_input_input] [contenteditable=true]',
@@ -91,6 +96,13 @@ export function stateExpression() {
     // a "local_<id>" form (and the client may redirect to chrome://). Accept both,
     // otherwise a perfectly valid turn is reported as un-resumable.
     const m = location.href.match(/doubao-chat\\/chat\\/([A-Za-z0-9_-]+)/);
+    // The per-turn elapsed counter lives in the LAST row only. Both testids are
+    // read because this build has been seen with either one populated.
+    const timerEl = last
+      ? (last.querySelector('[data-testid=preamble-elapsed-timer]')
+         || last.querySelector('[data-testid=preamble-elapsed]'))
+      : null;
+    const TURN_TIMER_TEXT = (timerEl?.innerText || '').trim() || null;
     return {
       // The challenge wording differs between builds: "select ... and drag" and
       // "click all images". Missing the latter made the worker poll a blocked
@@ -105,15 +117,32 @@ export function stateExpression() {
       loadingCount: document.querySelectorAll('[data-testid=message_loading]').length,
       text: (body?.innerText || '').trim(),
       /**
-       * The composer send button is the ONLY reliable end-of-turn signal in this
-       * client build. Its lifecycle, measured across full turns:
+       * Per-turn elapsed counter, read from the LAST assistant row ONLY.
+       *
+       * Measured on this client build (two independent long turns):
+       *   generating  -> "已处理 22 秒"   (a LIVE counter: it keeps ticking every
+       *                                    second even while no text is growing,
+       *                                    which is exactly a tool-call gap)
+       *   finished    -> "共用时 22 秒"   (fixed)
+       *   very short reply -> the element may be missing/empty for the first
+       *                                    seconds, so "absent" is NOT "finished"
+       *
+       * Scoping to the last row is essential: in a multi-row conversation every
+       * EARLIER finished row keeps showing 共用时 forever, so a conversation-wide
+       * search would report "done" the instant a new turn starts.
+       */
+      turnTimer: TURN_TIMER_TEXT,
+      // Positive "still working" / "finished" evidence derived from the same text.
+      timerRunning: /已处理/.test(TURN_TIMER_TEXT || ''),
+      timerDone: /共用时/.test(TURN_TIMER_TEXT || ''),
+      /**
+       * Composer send button. Measured lifecycle on this build:
        *   absent   before we type / after the turn really ends
        *   enabled  while the composer holds an unsent draft
-       *   disabled the ENTIRE time a turn is running — including the multi-second
-       *            gaps between tool calls when message_loading is temporarily
-       *            gone and a preamble like "我先看一下…" is on screen
-       * message_loading and preamble-elapsed both lie during those gaps, so
-       * neither may be used as the completion signal on its own.
+       *   disabled MOST of the time a turn runs - but it also goes absent during
+       *            tool-call gaps, so "absent" alone does NOT prove completion.
+       * This is why the per-turn counter above exists: it is the only signal that
+       * distinguishes "paused in a tool call" from "actually finished".
        */
       sendBtn: (() => {
         const b = document.querySelector('${SEL.send}');
@@ -342,7 +371,20 @@ async function clickSendOnce(s, expectedText) {
 function sendEvidence(st, before, clicked, sawDraft) {
   if (st.sentCount > before.sentCount) return { confirmSignal: 'sent-row' };
   if (!clicked) return null;
-  if (sawDraft && (st.composerText || '') === '') return { confirmSignal: 'composer-cleared' };
+  // A cleared composer ALONE is not proof our message was accepted: in concurrent
+  // runs a page can clear its composer when the client switches conversations, so
+  // accepting it marked an unsent turn as delivered and let us read a different
+  // conversation's reply (the "串台" bug). Require at least one independent signal
+  // that a turn actually began: generation indicator, a new assistant row/text, or
+  // a changed conversation id.
+  if (sawDraft && (st.composerText || '') === '') {
+    if (st.loadingCount > 0 || st.stopVisible) return { confirmSignal: 'turn-started' };
+    if (st.recvCount > before.recvCount || (st.text && st.text !== before.text)) return { confirmSignal: 'reply-started' };
+    if (st.conversationId && st.conversationId !== before.conversationId) return { confirmSignal: 'conversation-id' };
+    // Bare composer clear with no corroboration: do NOT confirm. Let the caller
+    // observe read-only instead of assuming the task was submitted.
+    return null;
+  }
   if (st.loadingCount > 0 || st.stopVisible) return { confirmSignal: 'turn-started' };
   if (st.conversationId && st.conversationId !== before.conversationId) return { confirmSignal: 'conversation-id' };
   return null;
@@ -425,54 +467,72 @@ async function insertAndSend(s, prompt, before, deadlineMs, isCurrentTurn) {
  * target opens with that mode already selected on this build; the click is kept
  * only as a fallback and its failure is not fatal.
  */
-export async function ensureWorkMode(s) {
+export async function ensureWorkMode(s, timeoutMs = 15000) {
+  // Cold start (especially several task pages opened at once right after connect)
+  // renders the editor BEFORE the mode/model chips. Reading the chip exactly once
+  // produced `local mode 本地电脑 required; observed: unknown` and killed three
+  // concurrent spawns in production even though every page was in 本地电脑 mode.
+  // Wait for a DECISIVE chip value: null means "not rendered yet", never "wrong
+  // mode". Only a chip that actually shows a different mode is a real failure.
+  const deadline = Date.now() + timeoutMs;
   let st = await readState(s);
   if (!st.workTabActive) {
     await s.evaluate(`(() => { const b=[...document.querySelectorAll('button')].find(b=>(b.innerText||'').trim()==='工作'); if(b) b.click(); })()`);
     await sleep(1200);
     st = await readState(s);
   }
-  if (!/本地电脑/.test(st.modeText || '')) throw new Error(`local mode 本地电脑 required; observed: ${st.modeText ?? 'unknown'}`);
-  return {modeText:st.modeText};
+  let wrongMode = null;
+  // Evaluate the state we already read first. When the chip is valid on the first
+  // read (the normal case) this adds NO extra readState call, preserving the
+  // observation timeline that callers/tests rely on.
+  while (true) {
+    const mode = st.modeText || '';
+    if (/本地电脑/.test(mode)) return {modeText: mode, workTabActive: st.workTabActive};
+    if (mode) { wrongMode = mode; break; }         // decisive, wrong mode: fail fast.
+    if (Date.now() >= deadline) break;            // chip never rendered in time.
+    await sleep(300);
+    st = await readState(s);                       // chip not rendered yet: wait.
+  }
+  // Only reached when the chip never rendered in time, or rendered a wrong mode.
+  // Note the distinction in the error so a caller can tell "UI not ready" (retry
+  // is safe) from "client is in a different mode" (needs user action).
+  const observed = wrongMode ?? st.modeText ?? 'unknown';
+  const err = new Error(wrongMode
+    ? `local mode 本地电脑 required; observed: ${observed}`
+    : `local mode 本地电脑 could not be confirmed: the mode chip did not render within ${timeoutMs}ms (observed: unknown)`);
+  err.code = wrongMode ? 'wrong-mode' : 'mode-unconfirmed';
+  err.retryable = !wrongMode;
+  throw err;
 }
 
 export async function waitForConversation(s, id, timeoutMs = 25000) {
   const deadline = Date.now()+timeoutMs;
   do {
     const st = await readState(s);
-    if (st.conversationId === id && st.sentCount > 0) return st;
+    // The URL carrying THIS conversation id is positive proof the right
+    // conversation loaded. Requiring `sentCount > 0` on top of that was wrong for
+    // 本地电脑 (local_<id>) conversations: measured runs showed their sent-row
+    // count can stay 0 forever even after a successful turn. That made every
+    // resume / read_result on a local_ conversation fail with "did not load; no
+    // message was sent" although the conversation and its answer were right
+    // there. Match the id, then allow a brief hydrate grace, but NEVER block on
+    // the sent counter.
+    if (st.conversationId === id && (st.recvCount > 0 || st.composerReady || st.sentCount > 0)) return st;
     await sleep(Math.min(300,Math.max(1,deadline-Date.now())));
   } while(Date.now()<deadline);
+  // Last chance: the id itself may have appeared right at the deadline.
+  const last = await readState(s).catch(() => null);
+  if (last?.conversationId === id) return last;
   throw new Error(`conversation ${id} did not load; no message was sent`);
 }
 
 /**
- * Decide whether the current turn has really finished.
- *
- * A preamble is a short "I'll start by…" line emitted BEFORE the real work.
- * It is the single most dangerous false-positive: measured repeatedly, Doubao
- * shows one, clears `message_loading` for several seconds (a tool-call gap), then
- * replaces it with the real answer. Returning it as final made the MCP look done
- * while the child was still working.
- *
- * The predicate therefore requires positive proof the turn started AND either
- * a definitive end signal or a very long quiet period.
- *
- * Measured sendBtn states on the task's OWN page (background tab):
- *   absent   -> before typing, and a brief flicker right after send
- *   enabled  -> unsent draft, AND sometimes after the turn ends (background tab
- *              keeps the composer editable) — so `enabled` alone proves nothing
- *   disabled -> the turn is definitely running, including tool-call gaps
- * Because `enabled` is ambiguous, the reliable rule is: saw loading>0, then a
- * long stable answer with loading back at 0. `absent` after activity is a faster
- * positive signal where present.
- */
-/**
  * Heuristic hint that a line looks like a preamble, NOT a verdict.
  *
- * It may bias timing (wait longer when a preamble-like line first appears) but it
- * must never permanently reject a real answer: "我会说中文。" is a complete and
- * valid answer even though it starts with 我会. A reviewer found exactly this bug.
+ * Kept ONLY as a diagnostic hint. The completion decision no longer consults it:
+ * judging an answer by its wording is unreliable in both directions (it rejects
+ * a real "我会说中文。" and a long report may also start with "我"). The turn's own
+ * elapsed counter is used instead — see isTurnSettled.
  */
 export function looksLikePreamble(text) {
   if (typeof text !== 'string') return false;
@@ -481,6 +541,27 @@ export function looksLikePreamble(text) {
   return /^(我先|我来|我会|正在|稍等|下面我|让我|我将|先|第一步|I'?ll|I will|Let me|Going to|First,?\s|I am going)/i.test(t);
 }
 
+/**
+ * Decide whether the current turn has really finished.
+ *
+ * Evidence order, strongest first:
+ *   1. The per-turn elapsed counter on the LAST assistant row — `已处理 N 秒`
+ *      means still generating (it keeps ticking through tool-call gaps, so a long
+ *      task can never be mistaken for a finished one), `共用时 N 秒` means done.
+ *   2. UI state — a visible loading indicator, stop control, or disabled send
+ *      button always blocks completion.
+ *   3. A quiet window over the answer text, used only when the counter is absent
+ *      (measured on very short replies, where the element can render late).
+ *
+ * Measured sendBtn states on the task's OWN page (background tab):
+ *   absent   -> before typing, a brief flicker right after send, AND during
+ *               tool-call gaps — so absent alone proves nothing
+ *   enabled  -> unsent draft, and sometimes after the turn ends (a background tab
+ *               keeps the composer editable)
+ *   disabled -> definitely running
+ * Because `absent`/`enabled` are both ambiguous, completion is never inferred from
+ * them alone; they only bound the quiet-window fallback.
+ */
 export function isTurnSettled({
   loadingCount = 0,
   text = '',
@@ -490,27 +571,40 @@ export function isTurnSettled({
   sawDisabled = false,
   stablePolls = 0,
   requiredStablePolls = 25,
+  // Per-turn elapsed counter of the LAST assistant row (see stateExpression).
+  timerRunning = false,
+  timerDone = false,
 } = {}) {
   if (!text) return false;
-  // Definitive "still running" signals.
-  if (loadingCount > 0 || stopVisible) return false;
-  if (sendBtn === 'disabled') return false;
+  // Definitive "still running" signals. A visible loading indicator, a stop
+  // control, or a disabled send button all block completion.
+  if (loadingCount > 0 || stopVisible || sendBtn === 'disabled') return false;
   // No proof the turn ever started: we are looking at pre-send state or a stale
   // answer from before our prompt. The caller sets sawActive on send-confirm, so
   // a very fast turn (never observed loading) still qualifies.
   if (!sawActive) return false;
 
-  // A preamble-like line is only a HINT to wait longer, never a permanent veto:
-  // "我会说中文。" is a complete answer. Doubling the window costs one extra
-  // couple of seconds but still accepts genuine short answers that start with
-  // intent words. Intermediate results in long tool-call gaps are also covered
-  // because the caller resets stablePolls whenever loading/disabled reappears.
-  const needed = looksLikePreamble(text) ? requiredStablePolls * 2 : requiredStablePolls;
+  // POSITIVE EVIDENCE FIRST — never guess from the answer's wording.
+  //
+  // The per-turn counter is the only signal that separates "paused inside a tool
+  // call" from "finished": measured live, it keeps ticking ("已处理 8 秒" ->
+  // "已处理 9 秒" -> …) for minutes while the text does not grow, then flips to
+  // "共用时 N 秒" exactly when the turn ends. So:
+  //   timerRunning -> NOT settled, regardless of how long the gap is.
+  //   timerDone    -> settled now (a positive completion marker).
+  // Both are read from the LAST row only, so an earlier finished row's 共用时 can
+  // never mark a brand-new turn as done.
+  if (timerRunning) return false;
+  if (timerDone) return true;
 
+  // The counter is missing/empty — measured on very short replies, where the
+  // element can be absent for the first seconds. Fall back to a quiet window. This
+  // fallback therefore does NOT have to out-guess long tool calls: any long gap
+  // shows the counter, and would have returned above.
   // Fast path: button disappeared after the turn was active.
-  if (sendBtn === 'absent' && sawDisabled && stablePolls >= 3 && !looksLikePreamble(text)) return true;
+  if (sendBtn === 'absent' && sawDisabled && stablePolls >= 3) return true;
 
-  return stablePolls >= needed;
+  return stablePolls >= requiredStablePolls;
 }
 
 /**
@@ -539,10 +633,43 @@ async function observeTurnInPage(s, { prompt, onProgress, deadlineMs, isCurrentT
   const before = await readState(s);
   context.conversationId = before.conversationId ?? null;
   let observedText = '';
+  // A turn's reply must come from a NEW assistant row appended AFTER our send.
+  // The old rule accepted any text change (`recvCount > before || text !== before`),
+  // which in concurrent runs adopted ANOTHER conversation's streamed answer and
+  // wrote it into this agent's record — the "串台" bug. Pin the row baseline and
+  // never adopt text until a new row actually appears.
+  const anchorRecvCount = before.recvCount;
+  let sawNewRow = false;
+  let pinnedId = null; // the conversation id to which THIS turn's reply belongs
   const observe = state => {
-    if (state.conversationId) context.conversationId = state.conversationId;
-    // Preserve only this turn's output, never a previous turn's visible answer.
-    if ((state.recvCount > before.recvCount || state.text !== before.text) && state.text) observedText = state.text;
+    // A fresh chat legitimately changes id (provisional `local_<id>` -> the real
+    // numeric id) around the time the first reply row appears. So we pin the id
+    // AT THE MOMENT our first new row shows up, and only flag a drift if the id
+    // changes AFTER that — that is the "串台" case where another conversation's
+    // transcript/reply replaces ours mid-turn.
+    if (state.recvCount > anchorRecvCount && !sawNewRow) {
+      sawNewRow = true;
+      pinnedId = state.conversationId ?? context.conversationId ?? null;
+      if (pinnedId) context.conversationId = pinnedId;
+    }
+    if (state.conversationId) {
+      if (pinnedId && state.conversationId !== pinnedId) {
+        // A provisional id may still be replaced by the client's real id shortly
+        // after the first row; that is a normal transition, not a drift.
+        if (/^local_/.test(pinnedId) && !/^local_/.test(state.conversationId)) {
+          pinnedId = state.conversationId;
+          context.conversationId = pinnedId;
+        } else {
+          context.conversationSwitched = { from: pinnedId, to: state.conversationId };
+        }
+      } else if (!pinnedId && (!context.conversationId || /^local_/.test(context.conversationId))) {
+        context.conversationId = state.conversationId;
+      }
+    }
+    // Only text from a confirmed new row belongs to this turn. Pre-existing text
+    // (a previous answer, or another conversation's answer leaking into the DOM)
+    // is ignored until our own reply row appears.
+    if (sawNewRow && state.text) observedText = state.text;
     context.partialText = observedText || undefined;
     return state;
   };
@@ -624,27 +751,70 @@ async function observeTurnInPage(s, { prompt, onProgress, deadlineMs, isCurrentT
     checkTurnOwnership(isCurrentTurn);
     st = observe(await readState(s));
 
-    if (!conversationId && st.conversationId) {
-      conversationId = st.conversationId;
-      // Report the id the instant it appears, not on the 15s heartbeat, so a
-      // fast turn or an early worker exit still persists the resume handle.
-      try { onProgress?.({ phase: 'conversation-id', conversationId }); } catch { /* ignore */ }
+    // If the page drifted to a different conversation, the text we can see is NOT
+    // ours. Never attribute it to this turn: stop observation as indeterminate so
+    // the caller recovers the real answer read-only instead of us writing another
+    // conversation's reply into this agent's record (the "串台" bug).
+    if (context.conversationSwitched) {
+      return {
+        ok: false,
+        stage: 'conversation-switched',
+        outcome: 'indeterminate',
+        mayHaveBeenSent: true,
+        dispatch: { ...dispatch, state: 'confirmed' },
+        send: { ...dispatch, state: 'confirmed', method: sendMethod, confirmedBy: dispatch.confirmedBy ?? 'reply-observed' },
+        conversationId: context.conversationId ?? conversationId,
+        conversationSwitched: context.conversationSwitched,
+        partialText: observedText || undefined,
+        sawActive, sawDisabled,
+        elapsedMs: Date.now() - started,
+        error: `the task page switched from conversation ${context.conversationSwitched.from} to ${context.conversationSwitched.to} while the turn was running, so the visible reply is not this turn's; the task may still be running in its own conversation — re-read it instead of re-sending`,
+      };
     }
 
-    if (Date.now() - lastBeat > 15000) {
+    // Track the conversation id, and KEEP UPGRADING it: a fresh 本地电脑 chat
+    // starts as a provisional `local_<id>` and is later replaced by the client's
+    // real numeric id. The old `if (!conversationId)` froze the provisional value,
+    // so the stored handle was a `local_` id that no later read_result could open
+    // ("conversation local_… did not load"). Always prefer the non-provisional id.
+    const provisionalId = (id) => !id || /^local_/.test(id);
+    if (st.conversationId && (provisionalId(conversationId) || st.conversationId !== conversationId)) {
+      if (provisionalId(conversationId) || !provisionalId(st.conversationId)) {
+        conversationId = st.conversationId;
+        // Report the id the instant it appears/changes, not on the heartbeat, so a
+        // fast turn or an early worker exit still persists a resumable handle.
+        try { onProgress?.({ phase: 'conversation-id', conversationId }); } catch { /* ignore */ }
+      }
+    }
+
+    // Publish liveness on EVERY poll (throttled below), including while generation
+    // is active. The old code only published in the 'reply' branch AFTER the
+    // active-generation `continue`, so a long tool-using turn that kept the button
+    // disabled never recorded any live state — the parent saw empty text/turnActive
+    // for the whole run. Include the current reply text when we have one.
+    if (Date.now() - lastBeat > 1200) {
       lastBeat = Date.now();
-      try { onProgress?.({ phase: 'polling', conversationId, elapsedMs: Date.now() - started, loading: st.loadingCount }); } catch { /* never fail a turn from a callback */ }
+      try {
+        onProgress?.({
+          phase: 'polling', conversationId, elapsedMs: Date.now() - started,
+          loading: st.loadingCount, sendBtn: st.sendBtn, stopVisible: st.stopVisible,
+          ...(observedText || candidateText ? { text: observedText || candidateText } : {}),
+        });
+      } catch { /* never fail a turn from a callback */ }
     }
 
     // A disabled button or an active loading indicator proves generation is
     // ongoing. CRITICAL: reset the stable counter here. Otherwise a preamble
     // left over from an earlier quiet spell would keep its accumulated count and
     // be accepted the instant loading clears — a false completion.
-    if (st.loadingCount > 0 || st.sendBtn === 'disabled' || st.stopVisible) {
+    // The per-turn counter ticking ("已处理 N 秒") is the same kind of proof and
+    // must reset the window too: that is exactly the long tool-call gap.
+    if (st.loadingCount > 0 || st.sendBtn === 'disabled' || st.stopVisible || st.timerRunning) {
       stablePolls = 0;
       lastActivityAt = Date.now();
       if (st.loadingCount > 0) sawActive = true;
       if (st.sendBtn === 'disabled') sawDisabled = true;
+      if (st.timerRunning) sawActive = true;
       continue;
     }
 
@@ -670,9 +840,10 @@ async function observeTurnInPage(s, { prompt, onProgress, deadlineMs, isCurrentT
       };
     }
 
-    const isNewReply = st.recvCount > before.recvCount
-      || (st.text && st.text !== before.text);
-    if (!isNewReply) { stablePolls = 0; continue; }
+    // Require a NEW assistant row before adopting any text. The previous rule also
+    // accepted a bare text change, which let another conversation's streamed reply
+    // be taken as this turn's answer in concurrent runs.
+    if (!sawNewRow) { stablePolls = 0; continue; }
     lastActivityAt = Date.now();
 
     if (!st.text) { stablePolls = 0; continue; }
@@ -697,6 +868,10 @@ async function observeTurnInPage(s, { prompt, onProgress, deadlineMs, isCurrentT
       } catch { /* a callback must never fail a turn */ }
     }
 
+    // NO content-based gate here. The per-turn elapsed counter (read from the last
+    // row) is the authoritative progress signal: it keeps ticking during tool gaps
+    // and flips to 共用时 on completion, so isTurnSettled can decide from positive
+    // evidence instead of guessing whether the text "looks like" a preamble.
     if (!isTurnSettled({
       loadingCount: st.loadingCount,
       stopVisible: st.stopVisible,
@@ -705,6 +880,8 @@ async function observeTurnInPage(s, { prompt, onProgress, deadlineMs, isCurrentT
       sawActive,
       sawDisabled,
       stablePolls,
+      timerRunning: Boolean(st.timerRunning),
+      timerDone: Boolean(st.timerDone),
     })) continue;
 
     // The answer is in hand. A brief grace period to publish the id; after that
@@ -718,7 +895,8 @@ async function observeTurnInPage(s, { prompt, onProgress, deadlineMs, isCurrentT
       if (st.conversationId) conversationId = st.conversationId;
       // A quiet answer can resume streaming while the client publishes its id.
       // Never return a cached verdict after observing renewed work or new text.
-      if (st.loadingCount > 0 || st.sendBtn === 'disabled' || st.stopVisible || st.text !== candidateText) {
+      if (st.loadingCount > 0 || st.sendBtn === 'disabled' || st.stopVisible
+          || st.text !== candidateText || st.timerRunning) {
         stablePolls = 0;
         if (st.sendBtn === 'disabled') sawDisabled = true;
         continue polling;
@@ -728,7 +906,11 @@ async function observeTurnInPage(s, { prompt, onProgress, deadlineMs, isCurrentT
     return {
       ok: true,
       text: candidateText,
-      completionSignal: st.sendBtn === 'absent' && sawDisabled && !looksLikePreamble(candidateText) ? 'send-button-cleared' : 'quiet-window',
+      // Name the evidence actually used, so a reader can tell a positive client
+      // completion marker from the weaker quiet-window fallback.
+      completionSignal: st.timerDone ? 'turn-timer-done'
+        : (st.sendBtn === 'absent' && sawDisabled ? 'send-button-cleared' : 'quiet-window'),
+      turnTimer: st.turnTimer ?? null,
       conversationId,
       resumable: Boolean(conversationId),
       sentCount: st.sentCount,
@@ -837,7 +1019,7 @@ export async function runDoubaoGui({ task, cwd, timeoutMs, config, port, convers
     if (resumeId) await waitForConversation(s,resumeId,Math.min(25000,Math.max(1,deadline-Date.now())));
     const work = await ensureWorkMode(s);
     const model = await readModelLabel(s);
-    const prompt = buildChildPrompt(task, cwd, config);
+    const prompt = buildChildPrompt(task, cwd, config, Boolean(resumeId));
 
     try { onProgress?.({ phase: 'sending', conversationId: resumeId }); } catch { /* ignore */ }
 
@@ -934,7 +1116,14 @@ export async function reobserveConversation({ conversationId, config, port, time
   const budget = Math.max(5000, Number(timeoutMs) || 30000);
   const deadline = Date.now() + budget;
   const p = Number(port) || Number(c.cdpPort) || 9223;
-  const isCurrentTurn = agentId ? () => isTurnActive(agentId, turnId) : undefined;
+  // Read-only re-observation must NOT use `isTurnActive`: that predicate requires
+  // `status === 'working'`, but recovery is called for `pending_result` /
+  // `unconfirmed` / `error` — exactly the statuses that are not working. Using it
+  // made every read_result fail with "this worker no longer owns the current turn"
+  // and forced callers to scrape the client over raw CDP. Guard the TURN IDENTITY
+  // instead, so a replaced turn is still rejected while an unresolved one can be
+  // read back.
+  const isCurrentTurn = agentId ? () => isTurnCurrent(agentId, turnId) : undefined;
   let target = null;
 
   try {

@@ -112,16 +112,20 @@ try {
         // Persist the conversation id the moment it is known, so an exit before
         // the final result still leaves a resumable handle.
         if (p?.conversationId) recordSeenConversation(agentId, p.conversationId, turnId);
-        // Persist the in-progress reply so the parent can see what the child is
-        // doing while it works, not only after it finishes.
-        if (p?.phase === 'reply') {
+        // Persist live state on EVERY progress phase, not only 'reply'. A long
+        // tool-using child can spend minutes with generation active and no new
+        // reply text; recording only on 'reply' left text/turnActive/lastObservedAt
+        // null for the whole run, so the parent saw an opaque "working" even
+        // though the child was nearly done. 'polling' carries liveness, 'reply'
+        // carries the latest full assistant text — both matter.
+        if (p?.phase === 'reply' || p?.phase === 'polling' || p?.phase === 'conversation-id') {
           recordLive(agentId, {
-            text: p.text,
+            ...(typeof p.text === 'string' ? { text: p.text } : {}),
             loadingCount: p.loading ?? 0,
             sendBtn: p.sendBtn ?? null,
             stopVisible: Boolean(p.stopVisible),
             conversationId: p.conversationId,
-            phase: 'reply',
+            phase: p.phase,
             turnId,
           });
         }

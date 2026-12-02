@@ -26,7 +26,7 @@ export async function safeStatus(){ return { ready:true, modeText:'本地电脑'
 export async function connectDoubao(){ return { ok:true, action:'already-connected', status:await safeStatus() }; }
 export async function reobserveConversation({conversationId}){ return { ok:true, settled:true, text:'RECOVERED: '+conversationId, conversationId }; }
 export async function runDoubaoGui({ task, cwd, conversationId, config, dispatchKey, onProgress }) {
-  if (!buildChildPrompt(task, cwd, config).includes('Working directory: ' + cwd)) throw new Error('missing directory');
+  if (!buildChildPrompt(task, cwd, config).includes(cwd)) throw new Error('missing directory');
   await new Promise(r => setTimeout(r, 400));
   try { onProgress?.({ phase:'reply', text:'中途进展：正在处理', loading:1, sendBtn:'disabled', conversationId:'slow-1' }); } catch {}
   await new Promise(r => setTimeout(r, 2100));

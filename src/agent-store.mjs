@@ -312,6 +312,10 @@ export function beginTurn(id, { turnId, task = null, force = false, idempotencyK
 export function failureStatus({ stage } = {}) {
   if (stage === 'send-unconfirmed') return 'unconfirmed';
   if (stage === 'timeout-partial' || stage === 'timeout-no-reply') return 'pending_result';
+  // The page drifted to another conversation: the task may still be running in
+  // its own conversation, so this is an UNKNOWN outcome to recover read-only —
+  // never a hard failure that invites a resend.
+  if (stage === 'conversation-switched') return 'pending_result';
   return 'error';
 }
 
@@ -319,6 +323,21 @@ export function failureStatus({ stage } = {}) {
 export function isTurnActive(id, turnId) {
   const rec = readAll().find(a => a.id === id);
   return Boolean(rec && rec.turnId === turnId && rec.status === 'working');
+}
+
+/**
+ * True while `turnId` is still the agent's CURRENT turn, regardless of status.
+ *
+ * This is the ownership rule for READ-ONLY re-observation (`read_result`). Unlike
+ * `isTurnActive` it does NOT require `status === 'working'`: the recovery path is
+ * used precisely for turns whose observation already ended in `pending_result` /
+ * `unconfirmed` / `error`, and those statuses must still be readable. What must
+ * be rejected is a turn that has been REPLACED by a newer dispatch, so we check
+ * only the turn identity. A stale re-read then cannot adopt a newer turn's reply.
+ */
+export function isTurnCurrent(id, turnId) {
+  const rec = readAll().find(a => a.id === id);
+  return Boolean(rec && rec.turnId === turnId);
 }
 
 /**

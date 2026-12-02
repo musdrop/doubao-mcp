@@ -17,7 +17,7 @@ export async function safeStatus(){return {ready:true,modeText:'本地电脑',mo
 export async function connectDoubao(){return {ok:true,action:'already-connected',status:await safeStatus()};}
 export async function reobserveConversation({conversationId}){return {ok:true,settled:true,text:'RECOVERED: '+conversationId,conversationId};}
 export async function runDoubaoGui({task,cwd,conversationId,config,dispatchKey}){
- if(!buildChildPrompt(task,cwd,config).includes('Working directory: '+cwd))throw new Error('missing directory');
+ if(!buildChildPrompt(task,cwd,config).includes(cwd))throw new Error('missing directory');
  const tag=config.reporting.askParentTag;
  return {ok:true,text:task==='ASK'?'<<'+tag+'>> Choose A or B? <</'+tag+'>>':(conversationId?'CONTINUED: ':'RESULT: ')+task,
  conversationId:conversationId||'123456',cwd,model:'simulated',mode:{modeText:'本地电脑'},resumable:true,

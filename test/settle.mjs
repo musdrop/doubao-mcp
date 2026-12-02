@@ -44,9 +44,13 @@ check('button disabled means still working',
 check('no proof the turn started never settles',
   isTurnSettled({ loadingCount: 0, text: 'name 是 doubao-mcp。', sendBtn: 'enabled', sawActive: false, sawDisabled: false, stablePolls: 99 }) === false);
 
-check('a preamble is not accepted at the normal threshold (wait longer)',
-  isTurnSettled({ loadingCount: 0, text: '我会逐步完成这三个步骤。', sendBtn: 'enabled', sawActive: true, sawDisabled: true, stablePolls: 25 }) === false,
-  'the preamble hint doubles the quiet window so a tool-call gap is not mistaken for completion');
+check('a ticking turn counter keeps the turn open, however long the text is quiet',
+  isTurnSettled({ loadingCount: 0, text: '我会逐步完成这三个步骤。', sendBtn: 'absent', sawActive: true, sawDisabled: true, stablePolls: 999, timerRunning: true }) === false,
+  'the per-turn elapsed counter keeps ticking through tool-call gaps, so it blocks completion');
+
+check('a finished turn counter settles immediately',
+  isTurnSettled({ loadingCount: 0, text: 'name 是 doubao-mcp。', sendBtn: 'absent', sawActive: true, sawDisabled: true, stablePolls: 0, timerDone: true }) === true,
+  'the client writes 共用时 only when the turn really ends');
 
 check('a preamble-like answer IS accepted once it stays stable long enough',
   isTurnSettled({ loadingCount: 0, text: '我会逐步完成这三个步骤。', sendBtn: 'enabled', sawActive: true, sawDisabled: true, stablePolls: 50 }) === true,
